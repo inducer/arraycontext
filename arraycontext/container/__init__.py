@@ -160,6 +160,7 @@ from arraycontext.typing import (
 
 if TYPE_CHECKING:
     from types import GenericAlias, UnionType
+    from typing import Any
 
     from pymbolic.geometric_algebra import CoeffT, MultiVector
 
@@ -281,7 +282,8 @@ def get_container_context_opt(ary: ArrayContainer) -> ArrayContext | None:
 
 # Sadly, ObjectArray is not usable here.
 @serialize_container.register(np.ndarray)
-def _serialize_ndarray_container(ary: numpy.ndarray) -> SerializedContainer:
+def _serialize_ndarray_container(
+        ary: numpy.ndarray[Any, Any]) -> SerializedContainer:
     if ary.dtype.char != "O":
         raise NotAnArrayContainerError(
                 f"cannot serialize '{type(ary).__name__}' with dtype '{ary.dtype}'")
@@ -300,8 +302,8 @@ def _serialize_ndarray_container(ary: numpy.ndarray) -> SerializedContainer:
 
 @deserialize_container.register(np.ndarray)
 def _deserialize_ndarray_container(
-        template: numpy.ndarray,
-        serialized: SerializedContainer) -> numpy.ndarray:
+        template: numpy.ndarray[Any, Any],
+        serialized: SerializedContainer) -> numpy.ndarray[Any, Any]:
     # disallow subclasses
     assert type(template) is np.ndarray
     assert template.dtype.char == "O"

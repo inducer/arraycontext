@@ -1124,7 +1124,7 @@ class _HasOuterBcastTypes(Protocol):
 
 @deprecated("use ArrayContext.from_numpy")
 def from_numpy(
-        ary: np.ndarray | ScalarLike,
+        ary: np.ndarray[Any, Any] | ScalarLike,
         actx: ArrayContext) -> ArrayOrContainerOrScalar:
     """Convert all :mod:`numpy` arrays in the :class:`~arraycontext.ArrayContainer`
     to the base array type of :class:`~arraycontext.ArrayContext`.
