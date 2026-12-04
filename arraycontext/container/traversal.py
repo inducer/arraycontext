@@ -1,7 +1,7 @@
-# mypy: disallow-untyped-defs
-
 """
 .. currentmodule:: arraycontext
+
+.. autofunction:: rec_map_container
 
 .. autofunction:: map_array_container
 .. autofunction:: multimap_array_container
@@ -31,19 +31,29 @@ Flattening and unflattening
 .. autofunction:: unflatten
 .. autofunction:: flat_size_and_dtype
 
-Numpy conversion
-~~~~~~~~~~~~~~~~
-.. autofunction:: from_numpy
-.. autofunction:: to_numpy
-
 Algebraic operations
 ~~~~~~~~~~~~~~~~~~~~
 .. autofunction:: outer
+
+.. currentmodule:: arraycontext.traversal
+
+References
+----------
+
+.. class:: ArrayOrScalar
+
+    See :class:`arraycontext.ArrayOrScalar`.
+
+.. class:: ArrayOrContainer
+
+    See :class:`arraycontext.ArrayOrContainer`.
+
+.. class:: ArrayContainerT
+
+    See :class:`arraycontext.ArrayContainerT`.
 """
 
 from __future__ import annotations
-
-from arraycontext.container.arithmetic import NumpyObjectArray
 
 
 __copyright__ = """
@@ -70,39 +80,90 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 
-from collections.abc import Callable, Iterable
 from functools import partial, singledispatch, update_wrapper
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast, overload
 from warnings import warn
 
 import numpy as np
+from typing_extensions import deprecated
+
+from pytools.obj_array import (
+    ObjectArray,
+    from_numpy as obj_array_from_numpy,
+    to_numpy as obj_array_to_numpy,
+)
 
 from arraycontext.container import (
-    ArrayContainer,
     NotAnArrayContainerError,
     SerializationKey,
     deserialize_container,
     get_container_context_recursively_opt,
+    is_array_container,
     serialize_container,
 )
-from arraycontext.context import (
-    Array,
-    ArrayContext,
-    ArrayOrContainer,
-    ArrayOrContainerOrScalar,
-    ArrayOrContainerT,
-    ArrayT,
+from arraycontext.typing import (
+    ArrayContainer,
+    ArrayContainerT,
+    NumpyOrContainerOrScalar,
     ScalarLike,
+    is_scalar_like,
+    shape_is_int_only,
 )
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Collection, Iterable
+
+    from arraycontext.context import ArrayContext
+    from arraycontext.typing import (
+        Array,
+        ArrayOrContainer,
+        ArrayOrContainerOrScalar,
+        ArrayOrContainerOrScalarT,
+        ArrayOrContainerT,
+        ArrayOrScalar,
+    )
 
 
 # {{{ array container traversal helpers
 
-def _map_array_container_impl(
-        f: Callable[[ArrayOrContainer], ArrayOrContainer],
-        ary: ArrayOrContainer, *,
-        leaf_cls: type | None = None,
-        recursive: bool = False) -> ArrayOrContainer:
+@overload
+def rec_map_container(
+            f: Callable[[ArrayOrScalar], ArrayOrScalar],
+            ary: ArrayContainerT,
+        ) -> ArrayContainerT: ...
+
+@overload
+def rec_map_container(
+            f: Callable[[ArrayOrScalar], ArrayOrScalar],
+            ary: ArrayOrContainerOrScalar,
+        ) -> ArrayOrContainerOrScalar: ...
+
+
+def rec_map_container(
+            f: Callable[[ArrayOrScalar], ArrayOrScalar],
+            ary: ArrayOrContainerOrScalar,
+        ) -> ArrayOrContainerOrScalar:
+    def rec(ary_: ArrayOrContainerOrScalar) -> ArrayOrContainerOrScalar:
+        try:
+            iterable = serialize_container(ary_)
+        except NotAnArrayContainerError:
+            if TYPE_CHECKING:
+                assert not is_array_container(ary_)
+
+            return f(ary_)
+        else:
+            return deserialize_container(ary_, [
+                (key, rec(subary)) for key, subary in iterable
+                ])
+    return rec(ary)
+
+
+def _rec_map_array_container_impl_with_leaf_cls(
+            f: Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar],
+            ary: ArrayOrContainerOrScalar, *,
+            leaf_cls: type | None = None,
+        ) -> ArrayOrContainerOrScalar:
     """Helper for :func:`rec_map_array_container`.
 
     :param leaf_cls: class on which we call *f* directly. This is mostly
@@ -110,7 +171,8 @@ def _map_array_container_impl(
         specific container classes. By default, the recursion is stopped when
         a non-:class:`ArrayContainer` class is encountered.
     """
-    def rec(ary_: ArrayOrContainer) -> ArrayOrContainer:
+
+    def rec(ary_: ArrayOrContainerOrScalar) -> ArrayOrContainerOrScalar:
         if type(ary_) is leaf_cls:  # type(ary) is never None
             return f(ary_)
 
@@ -120,10 +182,36 @@ def _map_array_container_impl(
             return f(ary_)
         else:
             return deserialize_container(ary_, [
-                (key, frec(subary)) for key, subary in iterable
+                (key, rec(subary)) for key, subary in iterable
                 ])
+    return rec(ary)
 
-    frec = rec if recursive else f
+
+def _nonrec_map_array_container_impl_with_leaf_cls(
+            f: Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar],
+            ary: ArrayOrContainerOrScalar, *,
+            leaf_cls: type | None = None,
+        ) -> ArrayOrContainerOrScalar:
+    """Helper for :func:`rec_map_array_container`.
+
+    :param leaf_cls: class on which we call *f* directly. This is mostly
+        useful in the recursive setting, where it can stop the recursion on
+        specific container classes. By default, the recursion is stopped when
+        a non-:class:`ArrayContainer` class is encountered.
+    """
+
+    def rec(ary_: ArrayOrContainerOrScalar) -> ArrayOrContainerOrScalar:
+        if type(ary_) is leaf_cls:  # type(ary) is never None
+            return f(ary_)
+
+        try:
+            iterable = serialize_container(ary_)
+        except NotAnArrayContainerError:
+            return f(ary_)
+        else:
+            return deserialize_container(ary_, [
+                (key, f(subary)) for key, subary in iterable
+                ])
     return rec(ary)
 
 
@@ -133,7 +221,7 @@ def _multimap_array_container_impl(
         reduce_func: (
             Callable[[ArrayContainer, Iterable[tuple[Any, Any]]], Any] | None) = None,
         leaf_cls: type | None = None,
-        recursive: bool = False) -> ArrayOrContainer:
+        recursive: bool = False) -> ArrayOrContainerOrScalar:
     """Helper for :func:`rec_multimap_array_container`.
 
     :param leaf_cls: class on which we call *f* directly. This is mostly
@@ -154,9 +242,16 @@ def _multimap_array_container_impl(
         except NotAnArrayContainerError:
             return f(*args_)
 
-        assert all(
-                type(args_[i]) is type(template_ary) for i in container_indices[1:]
-                ), f"expected type '{type(template_ary).__name__}'"
+        if __debug__:  # ruff:ignore[collapsible-if]
+            if not all(
+                        type(args_[i]) is type(template_ary)
+                        for i in container_indices[1:]
+                    ):
+                arg_summary = ", ".join(
+                    f"arg{i+1}: {type(arg)}"
+                    for i, arg in enumerate(args_))
+                raise TypeError(
+                    f"inconsistent types in multiple traversal: {arg_summary}")
 
         result = []
         new_args = list(args_)
@@ -212,16 +307,26 @@ def _multimap_array_container_impl(
     if len(container_indices) == 1 and reduce_func is None:
         # NOTE: if we just have one ArrayContainer in args, passing it through
         # _map_array_container_impl should be faster
-        def wrapper(ary: ArrayOrContainerT) -> ArrayOrContainerT:
+        def wrapper(ary: ArrayOrContainerOrScalarT) -> ArrayOrContainerOrScalarT:
             new_args = list(args)
             new_args[container_indices[0]] = ary
             return f(*new_args)
 
         update_wrapper(wrapper, f)
         template_ary: ArrayContainer = args[container_indices[0]]
-        return _map_array_container_impl(
-                wrapper, template_ary,
-                leaf_cls=leaf_cls, recursive=recursive)
+        if leaf_cls is None:
+            if recursive:
+                return rec_map_container(wrapper, template_ary)
+            else:
+                return _nonrec_map_array_container_impl_with_leaf_cls(
+                        wrapper, template_ary, leaf_cls=leaf_cls)
+        else:
+            if recursive:
+                return _rec_map_array_container_impl_with_leaf_cls(
+                        wrapper, template_ary, leaf_cls=leaf_cls)
+            else:
+                return _nonrec_map_array_container_impl_with_leaf_cls(
+                        wrapper, template_ary, leaf_cls=leaf_cls)
 
     # }}}
 
@@ -244,7 +349,7 @@ def stringify_array_container_tree(ary: ArrayOrContainer) -> str:
     :returns: a string for an ASCII tree representation of the array container,
         similar to `asciitree <https://github.com/mbr/asciitree>`__.
     """
-    def rec(lines: list[str], ary_: ArrayOrContainerT, level: int) -> None:
+    def rec(lines: list[str], ary_: ArrayOrContainerOrScalar, level: int) -> None:
         try:
             iterable = serialize_container(ary_)
         except NotAnArrayContainerError:
@@ -263,12 +368,23 @@ def stringify_array_container_tree(ary: ArrayOrContainer) -> str:
     return "\n".join(lines)
 
 
+@overload
 def map_array_container(
-        f: Callable[[Any], Any],
-        ary: ArrayOrContainer) -> ArrayOrContainer:
+        f: Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar],
+        ary: ArrayContainerT) -> ArrayContainerT: ...
+
+@overload
+def map_array_container(
+        f: Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar],
+        ary: ArrayOrContainerOrScalar) -> ArrayOrContainerOrScalar: ...
+
+
+def map_array_container(
+        f: Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar],
+        ary: ArrayOrContainerOrScalar) -> ArrayOrContainerOrScalar:
     r"""Applies *f* to all components of an :class:`ArrayContainer`.
 
-    Works similarly to :func:`~pytools.obj_array.obj_array_vectorize`, but
+    Works similarly to :func:`~pytools.obj_array.vectorize`, but
     on arbitrary containers.
 
     For a recursive version, see :func:`rec_map_array_container`.
@@ -289,7 +405,7 @@ def map_array_container(
 def multimap_array_container(f: Callable[..., Any], *args: Any) -> Any:
     r"""Applies *f* to the components of multiple :class:`ArrayContainer`\ s.
 
-    Works similarly to :func:`~pytools.obj_array.obj_array_vectorize_n_args`,
+    Works similarly to :func:`~pytools.obj_array.vectorize_n_args`,
     but on arbitrary containers. The containers must all have the same type,
     which will also be the return type.
 
@@ -301,10 +417,41 @@ def multimap_array_container(f: Callable[..., Any], *args: Any) -> Any:
     return _multimap_array_container_impl(f, *args, recursive=False)
 
 
+@overload
+# container, no leaf_class
 def rec_map_array_container(
-        f: Callable[[Any], Any],
-        ary: ArrayOrContainer,
-        leaf_class: type | None = None) -> ArrayOrContainer:
+        f: Callable[[ArrayOrScalar], ArrayOrScalar],
+        ary: ArrayContainerT,
+        leaf_class: None = None) -> ArrayContainerT: ...
+
+@overload
+# no leaf_class
+@deprecated("Use rec_map_container instead.")
+def rec_map_array_container(
+        f: Callable[[ArrayOrScalar], ArrayOrScalar],
+        ary: ArrayOrContainerOrScalar,
+        leaf_class: None = None) -> ArrayOrContainerOrScalar: ...
+
+@overload
+# container, with leaf_class
+def rec_map_array_container(
+        f: Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar],
+        ary: ArrayContainerT,
+        leaf_class: type | None = None) -> ArrayContainerT: ...
+
+@overload
+# with leaf_class
+def rec_map_array_container(
+        f: Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar],
+        ary: ArrayOrContainerOrScalar,
+        leaf_class: type | None = None) -> ArrayOrContainerOrScalar: ...
+
+
+def rec_map_array_container(
+        f: (Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar]
+            | Callable[[ArrayOrScalar], ArrayOrScalar]),
+        ary: ArrayOrContainerOrScalar,
+        leaf_class: type | None = None) -> ArrayOrContainerOrScalar:
     r"""Applies *f* recursively to an :class:`ArrayContainer`.
 
     For a non-recursive version see :func:`map_array_container`.
@@ -312,19 +459,45 @@ def rec_map_array_container(
     :param ary: a (potentially nested) structure of :class:`ArrayContainer`\ s,
         or an instance of a base array type.
     """
-    return _map_array_container_impl(f, ary, leaf_cls=leaf_class, recursive=True)
+    if leaf_class is None:
+        # Rely on the type checker deprecation for now. This causes a flood
+        # of warnings in user packages that makes CI logs unusable.
+        #
+        # warn("Calling rec_map_array_container without leaf_class "
+        #      "is deprecated. Prefer the simpler rec_map_container.",
+        #      DeprecationWarning, stacklevel=2)
+        return rec_map_container(
+                    cast("Callable[[ArrayOrScalar], ArrayOrScalar]", f), ary)
+    return _rec_map_array_container_impl_with_leaf_cls(
+            cast("Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar]", f),
+            ary, leaf_cls=leaf_class)
+
+
+@overload
+def mapped_over_array_containers(
+        f: None = None,
+        leaf_class: type | None = None) -> Callable[
+                [Callable[[Any], Any]],
+                Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar]]: ...
+
+@overload
+def mapped_over_array_containers(
+        f: Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar],
+        leaf_class: type | None = None
+    ) -> Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar]: ...
 
 
 def mapped_over_array_containers(
-        f: Callable[[ArrayOrContainer], ArrayOrContainer] | None = None,
+        f: Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar] | None = None,
         leaf_class: type | None = None) -> (
-            Callable[[ArrayOrContainer], ArrayOrContainer]
+            Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar]
             | Callable[
                 [Callable[[Any], Any]],
-                Callable[[ArrayOrContainer], ArrayOrContainer]]):
+                Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar]]):
     """Decorator around :func:`rec_map_array_container`."""
-    def decorator(g: Callable[[ArrayOrContainer], ArrayOrContainer]) -> Callable[
-            [ArrayOrContainer], ArrayOrContainer]:
+    def decorator(
+                g: Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar]
+            ) -> Callable[[ArrayOrContainerOrScalar], ArrayOrContainerOrScalar]:
         wrapper = partial(rec_map_array_container, g, leaf_class=leaf_class)
         update_wrapper(wrapper, g)
         return wrapper
@@ -375,9 +548,9 @@ def multimapped_over_array_containers(
 
 def keyed_map_array_container(
         f: Callable[
-            [SerializationKey, ArrayOrContainer],
+            [SerializationKey, ArrayOrContainerOrScalar],
             ArrayOrContainer],
-        ary: ArrayOrContainer) -> ArrayOrContainer:
+        ary: ArrayOrContainerOrScalar) -> ArrayOrContainerOrScalar:
     r"""Applies *f* to all components of an :class:`ArrayContainer`.
 
     Works similarly to :func:`map_array_container`, but *f* also takes an
@@ -399,22 +572,32 @@ def keyed_map_array_container(
             ])
 
 
+@overload
 def rec_keyed_map_array_container(
-        f: Callable[[tuple[SerializationKey, ...], ArrayT], ArrayT],
-        ary: ArrayOrContainer) -> ArrayOrContainer:
+        f: Callable[[tuple[SerializationKey, ...], ArrayOrScalar], ArrayOrScalar],
+        ary: ArrayContainerT) -> ArrayContainerT: ...
+
+@overload
+def rec_keyed_map_array_container(
+        f: Callable[[tuple[SerializationKey, ...], ArrayOrScalar], ArrayOrScalar],
+        ary: ArrayOrContainerOrScalar) -> ArrayOrContainerOrScalar: ...
+
+
+def rec_keyed_map_array_container(
+        f: Callable[[tuple[SerializationKey, ...], ArrayOrScalar], ArrayOrScalar],
+        ary: ArrayOrContainerOrScalar) -> ArrayOrContainerOrScalar:
     """
     Works similarly to :func:`rec_map_array_container`, except that *f* also
     takes in a traversal path to the leaf array. The traversal path argument is
     passed in as a tuple of identifiers of the arrays traversed before reaching
     the current array.
     """
-
     def rec(keys: tuple[SerializationKey, ...],
-            ary_: ArrayOrContainerT) -> ArrayOrContainerT:
+            ary_: ArrayOrContainerOrScalar) -> ArrayOrContainerOrScalar:
         try:
             iterable = serialize_container(ary_)
         except NotAnArrayContainerError:
-            return cast(ArrayOrContainerT, f(keys, cast(ArrayT, ary_)))
+            return cast("ArrayOrContainer", f(keys, cast("ArrayOrScalar", ary_)))
         else:
             return deserialize_container(ary_, [
                 (key, rec((*keys, key), subary)) for key, subary in iterable
@@ -453,7 +636,7 @@ def map_reduce_array_container(
 def multimap_reduce_array_container(
         reduce_func: Callable[[Iterable[Any]], Any],
         map_func: Callable[..., Any],
-        *args: Any) -> ArrayOrContainer:
+        *args: Any) -> ArrayOrContainerOrScalar:
     r"""Perform a map-reduce over multiple array containers.
 
     :param reduce_func: callable used to reduce over the components of any
@@ -475,11 +658,26 @@ def multimap_reduce_array_container(
         reduce_func=_reduce_wrapper, leaf_cls=None, recursive=False)
 
 
+@overload
+def rec_map_reduce_array_container(
+        reduce_func: Callable[[Iterable[Any]], Any],
+        map_func: Callable[[Any], Any],
+        ary: ArrayOrContainerOrScalar,
+        leaf_class: None = None) -> ArrayOrScalar: ...
+
+@overload
 def rec_map_reduce_array_container(
         reduce_func: Callable[[Iterable[Any]], Any],
         map_func: Callable[[Any], Any],
         ary: ArrayOrContainer,
-        leaf_class: type | None = None) -> ArrayOrContainer:
+        leaf_class: type | None = None) -> ArrayOrContainerOrScalar: ...
+
+
+def rec_map_reduce_array_container(
+        reduce_func: Callable[[Iterable[Any]], Any],
+        map_func: Callable[[Any], Any],
+        ary: ArrayOrContainerOrScalar,
+        leaf_class: type | None = None) -> ArrayOrContainerOrScalar:
     """Perform a map-reduce over array containers recursively.
 
     :param reduce_func: callable used to reduce over the components of *ary*
@@ -517,7 +715,7 @@ def rec_map_reduce_array_container(
 
         or any other such traversal.
     """
-    def rec(ary_: ArrayOrContainerT) -> ArrayOrContainerT:
+    def rec(ary_: ArrayOrContainerOrScalar) -> ArrayOrContainerOrScalar:
         if type(ary_) is leaf_class:
             return map_func(ary_)
         else:
@@ -537,7 +735,7 @@ def rec_multimap_reduce_array_container(
         reduce_func: Callable[[Iterable[Any]], Any],
         map_func: Callable[..., Any],
         *args: Any,
-        leaf_class: type | None = None) -> ArrayOrContainer:
+        leaf_class: type | None = None) -> ArrayOrContainerOrScalar:
     r"""Perform a map-reduce over multiple array containers recursively.
 
     :param reduce_func: callable used to reduce over the components of any
@@ -693,13 +891,13 @@ def flatten(
     """
     common_dtype = None
 
-    def _flatten(subary: ArrayOrContainer) -> list[Array]:
+    def _flatten(subary: ArrayOrContainerOrScalar) -> list[Array]:
         nonlocal common_dtype
 
         try:
             iterable = serialize_container(subary)
         except NotAnArrayContainerError:
-            subary_c = cast(Array, subary)
+            subary_c = cast("Array", subary)
 
             if common_dtype is None:
                 common_dtype = subary_c.dtype
@@ -724,7 +922,7 @@ def flatten(
                         "This functionality needs to be implemented by the "
                         "array context.") from exc
 
-            result = [flat_subary]
+            result: list[Array] = [flat_subary]
         else:
             result = []
             for _, isubary in iterable:
@@ -732,7 +930,7 @@ def flatten(
 
         return result
 
-    def _flatten_without_leaf_class(subary: ArrayOrContainer) -> Any:
+    def _flatten_without_leaf_class(subary: ArrayOrContainerOrScalar) -> Any:
         result = _flatten(subary)
 
         if len(result) == 1:
@@ -740,7 +938,7 @@ def flatten(
         else:
             return actx.np.concatenate(result)
 
-    def _flatten_with_leaf_class(subary: ArrayOrContainer) -> Any:
+    def _flatten_with_leaf_class(subary: ArrayOrContainerOrScalar) -> Any:
         if type(subary) is leaf_class:
             return _flatten_without_leaf_class(subary)
 
@@ -776,21 +974,26 @@ def unflatten(
         checking is performed on the unflattened array. Otherwise, these
         checks are skipped.
     """
-    # NOTE: https://github.com/python/mypy/issues/7057
-    offset = 0
+    offset: int = 0
     common_dtype = None
 
-    def _unflatten(template_subary: ArrayOrContainer) -> ArrayOrContainer:
+    def _unflatten(
+                template_subary: ArrayOrContainerOrScalar
+            ) -> ArrayOrContainerOrScalar:
         nonlocal offset, common_dtype
 
         try:
             iterable = serialize_container(template_subary)
         except NotAnArrayContainerError:
-            template_subary_c = cast(Array, template_subary)
+            template_subary_c = cast("Array", template_subary)
 
             # {{{ validate subary
 
-            if (offset + template_subary_c.size) > ary.size:
+            if (
+                    isinstance(offset, (int, np.integer))
+                    and isinstance(template_subary_c.size, (int, np.integer))
+                    and isinstance(ary.size, (int, np.integer))
+                    and (offset + template_subary_c.size) > ary.size):
                 raise ValueError("'template' and 'ary' sizes do not match: "
                     "'template' is too large") from None
 
@@ -813,10 +1016,16 @@ def unflatten(
 
             # {{{ reshape
 
+            if not isinstance(template_subary_c.size, (int, np.integer)):
+                raise NotImplementedError(
+                    "unflatten is not implemented for arrays with array-valued "
+                    "size.") from None
+
+            # FIXME: Not sure how to make the slicing part work for Array-valued sizes
             flat_subary = ary[offset:offset + template_subary_c.size]
             try:
                 subary = actx.np.reshape(flat_subary,
-                        template_subary_c.shape, order="C")
+                        shape_is_int_only(template_subary_c.shape), order="C")
             except ValueError as exc:
                 # NOTE: we can't do much if the array context fails to reshape,
                 # since it is the one responsible for the actual memory layout
@@ -830,17 +1039,17 @@ def unflatten(
 
             # {{{ check strides
 
-            if strict and hasattr(template_subary_c, "strides"):  # noqa: SIM102
+            if strict and hasattr(template_subary_c, "strides"):  # ruff:ignore[collapsible-if]
                 # Checking strides for 0 sized arrays is ill-defined
                 # since they cannot be indexed
                 if (
-                    # Mypy has a point: nobody promised a .strides attribute.
-                    template_subary_c.strides != subary.strides
+                    # pyright has a point: nobody promised a .strides attribute.
+                    template_subary_c.strides != subary.strides  # pyright: ignore[reportAttributeAccessIssue]
                     and template_subary_c.size != 0
                 ):
                     raise ValueError(
-                            # Mypy has a point: nobody promised a .strides attribute.
-                            f"strides do not match template: got {subary.strides}, "
+                            # pyright has a point: nobody promised a .strides attribute.
+                            f"strides do not match template: got {subary.strides}, "  # pyright: ignore[reportAttributeAccessIssue]
                             f"expected {template_subary_c.strides}") from None
 
             # }}}
@@ -867,11 +1076,12 @@ def unflatten(
         raise ValueError("'template' and 'ary' sizes do not match: "
             "'ary' is too large")
 
-    return cast(ArrayOrContainerT, result)
+    return cast("ArrayOrContainerT", result)
 
 
 def flat_size_and_dtype(
-        ary: ArrayOrContainer) -> tuple[int, np.dtype[Any] | None]:
+            ary: ArrayOrContainerOrScalar
+        ) -> tuple[Array | int | np.integer, np.dtype[Any] | None]:
     """
     :returns: a tuple ``(size, dtype)`` that would be the length and
         :class:`numpy.dtype` of the one-dimensional array returned by
@@ -879,22 +1089,24 @@ def flat_size_and_dtype(
     """
     common_dtype = None
 
-    def _flat_size(subary: ArrayOrContainer) -> int:
+    def _flat_size(subary: ArrayOrContainerOrScalar) -> Array | int | np.integer:
         nonlocal common_dtype
 
         try:
             iterable = serialize_container(subary)
         except NotAnArrayContainerError:
-            subary_c = cast(Array, subary)
+            if TYPE_CHECKING:
+                assert not is_array_container(subary)
+                assert not is_scalar_like(subary)
 
             if common_dtype is None:
-                common_dtype = subary_c.dtype
+                common_dtype = subary.dtype
 
-            if subary_c.dtype != common_dtype:
+            if subary.dtype != common_dtype:
                 raise ValueError("arrays in container have different dtypes: "
-                        f"got {subary_c.dtype}, expected {common_dtype}") from None
+                        f"got {subary.dtype}, expected {common_dtype}") from None
 
-            return subary_c.size
+            return subary.size
         else:
             return sum(_flat_size(isubary) for _, isubary in iterable)
 
@@ -904,8 +1116,13 @@ def flat_size_and_dtype(
 # }}}
 
 
+class _HasOuterBcastTypes(Protocol):
+    _outer_bcast_types: ClassVar[Collection[type]]
+
+
 # {{{ numpy conversion
 
+@deprecated("use ArrayContext.from_numpy")
 def from_numpy(
         ary: np.ndarray | ScalarLike,
         actx: ArrayContext) -> ArrayOrContainerOrScalar:
@@ -921,7 +1138,10 @@ def from_numpy(
     return actx.from_numpy(ary)
 
 
-def to_numpy(ary: ArrayOrContainer, actx: ArrayContext) -> ArrayOrContainer:
+@deprecated("use ArrayContext.to_numpy")
+def to_numpy(
+            ary: ArrayOrContainerOrScalar, actx: ArrayContext
+        ) -> NumpyOrContainerOrScalar:
     """Convert all arrays in the :class:`~arraycontext.ArrayContainer` to
     :mod:`numpy` using the provided :class:`~arraycontext.ArrayContext` *actx*.
 
@@ -938,7 +1158,10 @@ def to_numpy(ary: ArrayOrContainer, actx: ArrayContext) -> ArrayOrContainer:
 
 # {{{ algebraic operations
 
-def outer(a: Any, b: Any) -> Any:
+def outer(
+            a: ArrayOrContainerOrScalar,
+            b: ArrayOrContainerOrScalar
+        ) -> ArrayOrContainerOrScalar:
     """
     Compute the outer product of *a* and *b* while allowing either of them
     to be an :class:`ArrayContainer`.
@@ -953,7 +1176,7 @@ def outer(a: Any, b: Any) -> Any:
     have the same type.
     """
 
-    def treat_as_scalar(x: Any) -> bool:
+    def treat_as_scalar(x: ArrayOrContainerOrScalar) -> bool:
         try:
             serialize_container(x)
         except NotAnArrayContainerError:
@@ -962,20 +1185,23 @@ def outer(a: Any, b: Any) -> Any:
             return (
                 not isinstance(x, np.ndarray)
                 # This condition is whether "ndarrays should broadcast inside x".
-                and NumpyObjectArray not in x.__class__._outer_bcast_types)
+                and ObjectArray not in cast(
+                        "type[_HasOuterBcastTypes]", x.__class__)._outer_bcast_types)
 
-    a_is_ndarray = isinstance(a, np.ndarray)
-    b_is_ndarray = isinstance(b, np.ndarray)
+    a_is_ndarray = isinstance(a, ObjectArray)
+    b_is_ndarray = isinstance(b, ObjectArray)
 
-    if a_is_ndarray and a.dtype != object:
+    if isinstance(a, np.ndarray) and a.dtype != object:
         raise TypeError("passing a non-object numpy array is not allowed")
-    if b_is_ndarray and b.dtype != object:
+    if isinstance(b, np.ndarray) and b.dtype != object:
         raise TypeError("passing a non-object numpy array is not allowed")
 
     if treat_as_scalar(a) or treat_as_scalar(b):
-        return a*b
+        return a*b  # pyright: ignore[reportOperatorIssue,reportReturnType]
     elif a_is_ndarray and b_is_ndarray:
-        return np.outer(a, b)
+        return obj_array_from_numpy(np.outer(
+                            obj_array_to_numpy(a),
+                            obj_array_to_numpy(b)))
     elif a_is_ndarray or b_is_ndarray:
         return map_array_container(lambda x: outer(x, b), a)
     else:
@@ -983,7 +1209,7 @@ def outer(a: Any, b: Any) -> Any:
             raise TypeError(
                 "both arguments must have the same type if they are both "
                 "non-object-array array containers.")
-        return multimap_array_container(lambda x, y: outer(x, y), a, b)
+        return multimap_array_container(outer, a, b)
 
 # }}}
 

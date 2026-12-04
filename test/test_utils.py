@@ -26,8 +26,17 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
+
+# The imports below ignore deprecation because we're testing behavior when
+# deprecated types are used.
+
 import logging
-from typing import Optional, Tuple, cast  # noqa: UP035
+from typing import (  # ruff:ignore[deprecated-import]
+    ClassVar,
+    Optional,  # pyright: ignore[reportDeprecated]
+    Tuple,  # pyright: ignore[reportDeprecated]
+    cast,
+)
 
 import numpy as np
 import pytest
@@ -39,7 +48,7 @@ logger = logging.getLogger(__name__)
 # {{{ test_pt_actx_key_stringification_uniqueness
 
 def test_pt_actx_key_stringification_uniqueness():
-    from arraycontext.impl.pytato.compile import _ary_container_key_stringifier
+    from arraycontext.impl.pytato.utils import _ary_container_key_stringifier
 
     assert (_ary_container_key_stringifier(((3, 2), 3))
             != _ary_container_key_stringifier((3, (2, 3))))
@@ -63,9 +72,9 @@ def test_dataclass_array_container() -> None:
     class ArrayContainerWithOptional:
         x: np.ndarray
         # Deliberately left as Optional to test compatibility.
-        y: Optional[np.ndarray]  # noqa: UP045
+        y: Optional[np.ndarray]  # ruff:ignore[non-pep604-annotation-optional]  # pyright: ignore[reportDeprecated]
 
-    with pytest.raises(TypeError, match="Field 'y' union contains non-array"):
+    with pytest.raises(TypeError, match=r"Field 'y':.*non-homogeneous.*"):
         # NOTE: cannot have wrapped annotations (here by `Optional`)
         dataclass_array_container(ArrayContainerWithOptional)
 
@@ -77,9 +86,9 @@ def test_dataclass_array_container() -> None:
     class ArrayContainerWithTuple:
         x: Array
         # Deliberately left as Tuple to test compatibility.
-        y: Tuple[Array, Array]  # noqa: UP006
+        y: Tuple[Array, Array]  # ruff:ignore[non-pep585-annotation]
 
-    with pytest.raises(TypeError, match="Typing annotation not supported on field 'y'"):
+    with pytest.raises(TypeError, match=r"Field 'y':.*has an element type.*"):
         dataclass_array_container(ArrayContainerWithTuple)
 
     @dataclass
@@ -87,7 +96,7 @@ def test_dataclass_array_container() -> None:
         x: Array
         y: tuple[Array, Array]
 
-    with pytest.raises(TypeError, match="Typing annotation not supported on field 'y'"):
+    with pytest.raises(TypeError, match=r"Field 'y':.*has an element type.*"):
         dataclass_array_container(ArrayContainerWithTupleAlt)
 
     # }}}
@@ -150,11 +159,20 @@ def test_dataclass_container_unions() -> None:
     @dataclass
     class ArrayContainerWithWrongUnion:
         x: np.ndarray
-        y: np.ndarray | float
+        y: np.ndarray | list[str]
 
-    with pytest.raises(TypeError, match="Field 'y' union contains non-array container"):
-        # NOTE: float is not an ArrayContainer, so y should fail
+    with pytest.raises(TypeError, match=r"Field 'y':.*non-homogeneous.*"):
+        # NOTE: str is not an ArrayContainer, so y should fail
         dataclass_array_container(ArrayContainerWithWrongUnion)
+
+    @dataclass
+    class ArrayContainerWithWrongUnion2:
+        x: np.ndarray
+        y: np.ndarray | str
+
+    with pytest.raises(TypeError, match=r"Field 'y':.*non-homogeneous.*"):
+        # NOTE: str is not an ArrayContainer, so y should fail
+        dataclass_array_container(ArrayContainerWithWrongUnion2)
 
     # }}}
 
@@ -165,7 +183,7 @@ def test_dataclass_container_unions() -> None:
         x: np.ndarray
         y: np.ndarray | None
 
-    with pytest.raises(TypeError, match="Field 'y' union contains non-array container"):
+    with pytest.raises(TypeError, match=r"Field 'y':.*non-homogeneous.*"):
         # NOTE: None is not an ArrayContainer, so y should fail
         dataclass_array_container(ArrayContainerWithWrongUnion)
 
@@ -208,14 +226,16 @@ def test_stringify_array_container_tree() -> None:
         norm_type: str
         extent: float
 
+        __array_ufunc__: ClassVar[None] = None
+
     rng = np.random.default_rng(seed=42)
-    a = ArrayWrapper(ary=cast(Array, rng.random(10)))
+    a = ArrayWrapper(ary=cast("Array", rng.random(10)))
     d = SomeContainer(
-              points=cast(Array, rng.random((2, 10))),
+              points=cast("Array", rng.random((2, 10))),
               radius=rng.random(),
               centers=a)
     c = SomeContainer(
-              points=cast(Array, rng.random((2, 10))),
+              points=cast("Array", rng.random((2, 10))),
               radius=rng.random(),
               centers=a)
     ary = SomeOtherContainer(

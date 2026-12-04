@@ -1,108 +1,7 @@
-# mypy: disallow-untyped-defs
-
 """
 .. currentmodule:: arraycontext
 
-.. autoclass:: ArrayContainer
-.. autoclass:: ArithArrayContainer
-.. class:: ArrayContainerT
-
-    A type variable with a lower bound of :class:`ArrayContainer`.
-
-.. autoexception:: NotAnArrayContainerError
-
-Serialization/deserialization
------------------------------
-
-.. autoclass:: SerializationKey
-.. autoclass:: SerializedContainer
-.. autofunction:: is_array_container_type
-.. autofunction:: serialize_container
-.. autofunction:: deserialize_container
-
-Context retrieval
------------------
-.. autofunction:: get_container_context_opt
-.. autofunction:: get_container_context_recursively
-.. autofunction:: get_container_context_recursively_opt
-
-:class:`~pymbolic.geometric_algebra.MultiVector` support
----------------------------------------------------------
-
-.. autofunction:: register_multivector_as_array_container
-
-.. currentmodule:: arraycontext.container
-
-Canonical locations for type annotations
-----------------------------------------
-
-.. class:: ArrayContainerT
-
-    :canonical: arraycontext.ArrayContainerT
-
-.. class:: ArrayOrContainerT
-
-    :canonical: arraycontext.ArrayOrContainerT
-
-.. class:: SerializationKey
-
-    :canonical: arraycontext.SerializationKey
-
-.. class:: SerializedContainer
-
-    :canonical: arraycontext.SerializedContainer
-"""
-
-from __future__ import annotations
-
-
-__copyright__ = """
-Copyright (C) 2020-1 University of Illinois Board of Trustees
-"""
-
-__license__ = """
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-"""
-
-from collections.abc import Hashable, Sequence
-from functools import singledispatch
-from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeVar
-
-# For use in singledispatch type annotations, because sphinx can't figure out
-# what 'np' is.
-import numpy
-import numpy as np
-from typing_extensions import Self
-
-from arraycontext.context import ArrayContext, ArrayOrScalar
-
-
-if TYPE_CHECKING:
-    from pymbolic.geometric_algebra import MultiVector
-
-    from arraycontext import ArrayOrContainer
-
-
-# {{{ ArrayContainer
-
-class ArrayContainer(Protocol):
-    """
+.. class:: ArrayContainer
     A protocol for generic containers of the array type supported by the
     :class:`ArrayContext`.
 
@@ -137,50 +36,146 @@ class ArrayContainer(Protocol):
         This class is used in type annotation and as a marker of array container
         attributes for :func:`~arraycontext.dataclass_array_container`.
         As a protocol, it is not intended as a superclass.
-    """
 
-    # Array containers do not need to have any particular features, so this
-    # protocol is deliberately empty.
+    .. note::
 
-    # This *is* used as a type annotation in dataclasses that are processed
-    # by dataclass_array_container, where it's used to recognize attributes
-    # that are container-typed.
+        For the benefit of type checkers, array containers are recognized by
+        having the declaration::
+
+            __array_ufunc__: ClassVar[None] = None
+
+        in their body. In addition to its use as a recognition feature, this also
+        prevents unintended arithmetic in conjunction with :mod:`numpy` arrays.
+        This should be considered experimental for now, and it may well change.
+
+.. autoclass:: ArithArrayContainer
+.. autoclass:: ArrayContainerT
+.. autoclass:: ArithArrayContainerT
+
+.. autoexception:: NotAnArrayContainerError
+
+Serialization/deserialization
+-----------------------------
+
+.. autoclass:: SerializationKey
+.. autoclass:: SerializedContainer
+.. autofunction:: is_array_container_type
+.. autofunction:: serialize_container
+.. autofunction:: deserialize_container
+
+Context retrieval
+-----------------
+.. autofunction:: get_container_context_opt
+.. autofunction:: get_container_context_recursively
+.. autofunction:: get_container_context_recursively_opt
+
+:class:`~pymbolic.geometric_algebra.MultiVector` support
+---------------------------------------------------------
+
+.. autofunction:: register_multivector_as_array_container
+
+.. currentmodule:: arraycontext.container
+
+Canonical locations for type annotations
+----------------------------------------
+
+.. class:: ArrayContainerT
+
+    :canonical: arraycontext.ArrayContainerT
+
+.. class:: SerializationKey
+
+    :canonical: arraycontext.SerializationKey
+
+.. class:: SerializedContainer
+
+    :canonical: arraycontext.SerializedContainer
+
+References
+----------
+
+.. class:: GenericAlias
+
+    See :class:`types.GenericAlias`.
+
+.. class:: UnionType
+
+    See :class:`types.UnionType`.
+"""
+
+from __future__ import annotations
 
 
-class ArithArrayContainer(ArrayContainer, Protocol):
-    """
-    A sub-protocol of :class:`ArrayContainer` that supports basic arithmetic.
-    """
+__copyright__ = """
+Copyright (C) 2020-1 University of Illinois Board of Trustees
+"""
 
-    # This is loose and permissive, assuming that any array can be added
-    # to any container. The alternative would be to plaster type-ignores
-    # on all those uses. Achieving typing precision on what broadcasting is
-    # allowable seems like a huge endeavor and is likely not feasible without
-    # a mypy plugin. Maybe some day? -AK, November 2024
+__license__ = """
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-    def __neg__(self) -> Self: ...
-    def __abs__(self) -> Self: ...
-    def __add__(self, other: ArrayOrScalar | Self) -> Self: ...
-    def __radd__(self, other: ArrayOrScalar | Self) -> Self: ...
-    def __sub__(self, other: ArrayOrScalar | Self) -> Self: ...
-    def __rsub__(self, other: ArrayOrScalar | Self) -> Self: ...
-    def __mul__(self, other: ArrayOrScalar | Self) -> Self: ...
-    def __rmul__(self, other: ArrayOrScalar | Self) -> Self: ...
-    def __truediv__(self, other: ArrayOrScalar | Self) -> Self: ...
-    def __rtruediv__(self, other: ArrayOrScalar | Self) -> Self: ...
-    def __pow__(self, other: ArrayOrScalar | Self) -> Self: ...
-    def __rpow__(self, other: ArrayOrScalar | Self) -> Self: ...
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+"""
+
+from collections.abc import Hashable, Sequence
+from functools import singledispatch
+from typing import (
+    TYPE_CHECKING,
+    TypeAlias,
+)
+
+# For use in singledispatch type annotations, because sphinx can't figure out
+# what 'np' is.
+import numpy
+import numpy as np
+from typing_extensions import TypeIs
+
+from pytools.obj_array import ObjectArray, ObjectArrayND as ObjectArrayND
+
+from arraycontext.typing import (
+    ArithArrayContainer as ArithArrayContainer,
+    ArrayContainer,
+    ArrayContainerT,
+    ArrayOrArithContainer,
+    ArrayOrArithContainerOrScalar as ArrayOrArithContainerOrScalar,
+    ArrayOrContainerOrScalar,
+    _UserDefinedArithArrayContainer,
+    _UserDefinedArrayContainer,
+    all_type_leaves_satisfy_predicate,
+)
 
 
-ArrayContainerT = TypeVar("ArrayContainerT", bound=ArrayContainer)
+if TYPE_CHECKING:
+    from types import GenericAlias, UnionType
 
+    from pymbolic.geometric_algebra import CoeffT, MultiVector
+
+    from arraycontext.context import ArrayContext
+    from arraycontext.typing import ArrayOrScalar as ArrayOrScalar
+
+
+# {{{ ArrayContainer traversals
 
 class NotAnArrayContainerError(TypeError):
     """:class:`TypeError` subclass raised when an array container is expected."""
 
 
 SerializationKey: TypeAlias = Hashable
-SerializedContainer: TypeAlias = Sequence[tuple[SerializationKey, "ArrayOrContainer"]]
+SerializedContainer: TypeAlias = Sequence[
+    tuple[SerializationKey, ArrayOrContainerOrScalar]]
 
 
 @singledispatch
@@ -213,7 +208,7 @@ def serialize_container(
 @singledispatch
 def deserialize_container(
         template: ArrayContainerT,
-        serialized: SerializedContainer) -> ArrayContainerT:
+        serialized: SerializedContainer) -> ArrayContainerT:  # pyright: ignore[reportUnusedParameter]
     """Deserialize a sequence into an array container following a *template*.
 
     :param template: an instance of an existing object that
@@ -226,7 +221,7 @@ def deserialize_container(
             f"'{type(template).__name__}' cannot be deserialized as a container")
 
 
-def is_array_container_type(cls: type) -> bool:
+def is_array_container_type(cls: type | GenericAlias | UnionType) -> bool:
     """
     :returns: *True* if the type *cls* has a registered implementation of
         :func:`serialize_container`, or if it is an :class:`ArrayContainer`.
@@ -238,15 +233,18 @@ def is_array_container_type(cls: type) -> bool:
         function will say that :class:`numpy.ndarray` is an array container
         type, only object arrays *actually are* array containers.
     """
-    assert isinstance(cls, type), f"must pass a {type!r}, not a '{cls!r}'"
+    def _is_array_container_type(tp: type) -> bool:
+        return (
+                tp is ObjectArray
+                or tp is _UserDefinedArrayContainer
+                or tp is _UserDefinedArithArrayContainer
+                or (serialize_container.dispatch(tp)
+                    is not serialize_container.__wrapped__))  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
 
-    return (
-            cls is ArrayContainer
-            or (serialize_container.dispatch(cls)
-                is not serialize_container.__wrapped__))  # type:ignore[attr-defined]
+    return all_type_leaves_satisfy_predicate(_is_array_container_type, cls)
 
 
-def is_array_container(ary: object) -> bool:
+def is_array_container(ary: object) -> TypeIs[ArrayContainer]:
     """
     :returns: *True* if the instance *ary* has a registered implementation of
         :func:`serialize_container`.
@@ -259,7 +257,7 @@ def is_array_container(ary: object) -> bool:
             "cheaper option, see is_array_container_type.",
             DeprecationWarning, stacklevel=2)
     return (serialize_container.dispatch(ary.__class__)
-            is not serialize_container.__wrapped__       # type:ignore[attr-defined]
+            is not serialize_container.__wrapped__       # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
             # numpy values with scalar elements aren't array containers
             and not (isinstance(ary, np.ndarray)
                      and ary.dtype.kind != "O")
@@ -281,9 +279,9 @@ def get_container_context_opt(ary: ArrayContainer) -> ArrayContext | None:
 
 # {{{ object arrays as array containers
 
+# Sadly, ObjectArray is not usable here.
 @serialize_container.register(np.ndarray)
-def _serialize_ndarray_container(
-        ary: numpy.ndarray) -> SerializedContainer:
+def _serialize_ndarray_container(ary: numpy.ndarray) -> SerializedContainer:
     if ary.dtype.char != "O":
         raise NotAnArrayContainerError(
                 f"cannot serialize '{type(ary).__name__}' with dtype '{ary.dtype}'")
@@ -301,8 +299,7 @@ def _serialize_ndarray_container(
 
 
 @deserialize_container.register(np.ndarray)
-# https://github.com/python/mypy/issues/13040
-def _deserialize_ndarray_container(  # type: ignore[misc]
+def _deserialize_ndarray_container(
         template: numpy.ndarray,
         serialized: SerializedContainer) -> numpy.ndarray:
     # disallow subclasses
@@ -311,8 +308,7 @@ def _deserialize_ndarray_container(  # type: ignore[misc]
 
     result = type(template)(template.shape, dtype=object)
     for i, subary in serialized:
-        # FIXME: numpy annotations don't seem to handle object arrays very well
-        result[i] = subary  # type: ignore[call-overload]
+        result[i] = subary
 
     return result
 
@@ -322,7 +318,7 @@ def _deserialize_ndarray_container(  # type: ignore[misc]
 # {{{ get_container_context_recursively
 
 def get_container_context_recursively_opt(
-        ary: ArrayContainer) -> ArrayContext | None:
+        ary: ArrayOrContainerOrScalar) -> ArrayContext | None:
     """Walks the :class:`ArrayContainer` hierarchy to find an
     :class:`ArrayContext` associated with it.
 
@@ -356,7 +352,7 @@ def get_container_context_recursively_opt(
         return actx
 
 
-def get_container_context_recursively(ary: ArrayContainer) -> ArrayContext | None:
+def get_container_context_recursively(ary: ArrayContainer) -> ArrayContext:
     """Walks the :class:`ArrayContainer` hierarchy to find an
     :class:`ArrayContext` associated with it.
 
@@ -367,13 +363,7 @@ def get_container_context_recursively(ary: ArrayContainer) -> ArrayContext | Non
     """
     actx = get_container_context_recursively_opt(ary)
     if actx is None:
-        # raise ValueError("no array context was found")
-        from warnings import warn
-        warn("No array context was found. This will be an error starting in "
-                "July of 2022. If you would like the function to return "
-                "None if no array context was found, use "
-                "get_container_context_recursively_opt.",
-                DeprecationWarning, stacklevel=2)
+        raise ValueError("no array context was found")
 
     return actx
 
@@ -385,19 +375,20 @@ def get_container_context_recursively(ary: ArrayContainer) -> ArrayContext | Non
 # FYI: This doesn't, and never should, make arraycontext directly depend on pymbolic.
 # (Though clearly there exists a dependency via loopy.)
 
-def _serialize_multivec_as_container(mv: MultiVector) -> SerializedContainer:
+def _serialize_multivec_as_container(
+            mv: MultiVector[ArrayOrArithContainer]
+        ) -> SerializedContainer:
     return list(mv.data.items())
 
 
-# FIXME: Ignored due to https://github.com/python/mypy/issues/13040
-def _deserialize_multivec_as_container(  # type: ignore[misc]
-        template: MultiVector,
-        serialized: SerializedContainer) -> MultiVector:
+def _deserialize_multivec_as_container(
+        template: MultiVector[CoeffT],
+        serialized: SerializedContainer) -> MultiVector[CoeffT]:
     from pymbolic.geometric_algebra import MultiVector
     return MultiVector(dict(serialized), space=template.space)
 
 
-def _get_container_context_opt_from_multivec(mv: MultiVector) -> None:
+def _get_container_context_opt_from_multivec(mv: MultiVector[CoeffT]) -> None:
     return None
 
 

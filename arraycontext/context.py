@@ -1,6 +1,4 @@
-# mypy: disallow-untyped-defs
-
-"""
+r"""
 .. _freeze-thaw:
 
 Freezing and thawing
@@ -80,63 +78,15 @@ The :class:`ArrayContext` Interface
 
 .. autoclass:: ArrayContext
 
+.. autoclass:: SparseMatrix
+.. autoclass:: CSRMatrix
+
 .. autofunction:: tag_axes
 
-Types and Type Variables for Arrays and Containers
---------------------------------------------------
+.. class:: P
 
-.. autoclass:: Array
-
-.. autodata:: ArrayT
-
-    A type variable with a lower bound of :class:`Array`.
-
-.. autodata:: ScalarLike
-
-    A type annotation for scalar types commonly usable with arrays.
-
-See also :class:`ArrayContainer` and :class:`ArrayOrContainerT`.
-
-.. autodata:: ArrayOrContainer
-
-.. autodata:: ArrayOrContainerT
-
-    A type variable with a bound of :class:`ArrayOrContainer`.
-
-.. autodata:: ArrayOrArithContainer
-
-.. autodata:: ArrayOrArithContainerT
-
-    A type variable with a bound of :class:`ArrayOrArithContainer`.
-
-.. autodata:: ArrayOrArithContainerOrScalar
-
-.. autodata:: ArrayOrArithContainerOrScalarT
-
-    A type variable with a bound of :class:`ArrayOrContainerOrScalar`.
-
-.. autodata:: ArrayOrContainerOrScalar
-
-.. autodata:: ArrayOrContainerOrScalarT
-
-    A type variable with a bound of :class:`ArrayOrContainerOrScalar`.
-
-.. currentmodule:: arraycontext.context
-
-Canonical locations for type annotations
-----------------------------------------
-
-.. class:: ArrayT
-
-    :canonical: arraycontext.ArrayT
-
-.. class:: ArrayOrContainerT
-
-    :canonical: arraycontext.ArrayOrContainerT
-
-.. class:: ArrayOrContainerOrScalarT
-
-    :canonical: arraycontext.ArrayOrContainerOrScalarT
+    A :class:`typing.ParamSpec` representing the arguments of a function
+    being :meth:`ArrayContext.outline`\ d.
 """
 
 from __future__ import annotations
@@ -166,119 +116,72 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 
+
+import dataclasses
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypeVar, Union, overload
+from collections.abc import Callable, Hashable, Mapping
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ParamSpec,
+    TypeAlias,
+    cast,
+    overload,
+)
 from warnings import warn
 
-import numpy as np
-from typing_extensions import Self
+from typing_extensions import Self, TypeIs, override
 
 from pytools import memoize_method
-from pytools.tag import ToTagSetConvertible
+
+from arraycontext.container.traversal import (
+    rec_map_container,
+)
 
 
 if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import DTypeLike
+
     import loopy
+    from pytools.tag import Tag, ToTagSetConvertible
 
-    from arraycontext.container import ArithArrayContainer, ArrayContainer
-
-
-# {{{ typing
-
-class Array(Protocol):
-    """A :class:`~typing.Protocol` for the array type supported by
-    :class:`ArrayContext`.
-
-    This is meant to aid in typing annotations. For a explicit list of
-    supported types see :attr:`ArrayContext.array_types`.
-
-    .. attribute:: shape
-    .. attribute:: size
-    .. attribute:: dtype
-    .. attribute:: __getitem__
-
-    In addition, arrays are expected to support basic arithmetic.
-    """
-
-    @property
-    def shape(self) -> tuple[int, ...]:
-        ...
-
-    @property
-    def size(self) -> int:
-        ...
-
-    @property
-    def dtype(self) -> np.dtype[Any]:
-        ...
-
-    # Covering all the possible index variations is hard and (kind of) futile.
-    # If you'd  like to see how, try changing the Any to
-    # AxisIndex = slice | int | "Array"
-    # Index = AxisIndex |tuple[AxisIndex]
-    def __getitem__(self, index: Any) -> Array:
-        ...
-
-    # some basic arithmetic that's supposed to work
-    def __neg__(self) -> Self: ...
-    def __abs__(self) -> Self: ...
-    def __add__(self, other: Self | ScalarLike) -> Self: ...
-    def __radd__(self, other: Self | ScalarLike) -> Self: ...
-    def __sub__(self, other: Self | ScalarLike) -> Self: ...
-    def __rsub__(self, other: Self | ScalarLike) -> Self: ...
-    def __mul__(self, other: Self | ScalarLike) -> Self: ...
-    def __rmul__(self, other: Self | ScalarLike) -> Self: ...
-    def __truediv__(self, other: Self | ScalarLike) -> Self: ...
-    def __rtruediv__(self, other: Self | ScalarLike) -> Self: ...
+    from .fake_numpy import BaseFakeNumpyNamespace
+    from .typing import (
+        Array,
+        ArrayContainerT,
+        ArrayOrArithContainerOrScalarT,
+        ArrayOrContainer,
+        ArrayOrContainerOrScalar,
+        ArrayOrContainerOrScalarT,
+        ArrayOrScalar,
+        ContainerOrScalarT,
+        NumpyOrContainerOrScalar,
+        ScalarLike,
+    )
 
 
-# deprecated, use ScalarLike instead
-ScalarLike: TypeAlias = int | float | complex | np.generic
-Scalar = ScalarLike
-ScalarLikeT = TypeVar("ScalarLikeT", bound=ScalarLike)
+P = ParamSpec("P")
 
-# NOTE: I'm kind of not sure about the *Tc versions of these type variables.
-# mypy seems better at understanding arithmetic performed on the *Tc versions
-# than the *T, versions, whereas pyright doesn't seem to care.
-#
-# This issue seems to be part of it:
-# https://github.com/python/mypy/issues/18203
-# but there is likely other stuff lurking.
-#
-# For now, they're purposefully not in the main arraycontext.* name space.
-ArrayT = TypeVar("ArrayT", bound=Array)
-ArrayOrScalar: TypeAlias = "Array | ScalarLike"
-ArrayOrContainer: TypeAlias = "Array | ArrayContainer"
-ArrayOrArithContainer: TypeAlias = "Array | ArithArrayContainer"
-ArrayOrContainerT = TypeVar("ArrayOrContainerT", bound=ArrayOrContainer)
-ArrayOrContainerTc = TypeVar("ArrayOrContainerTc",
-                            Array, "ArrayContainer", "ArithArrayContainer")
-ArrayOrArithContainerT = TypeVar("ArrayOrArithContainerT", bound=ArrayOrArithContainer)
-ArrayOrArithContainerTc = TypeVar("ArrayOrArithContainerTc",
-                                 Array, "ArithArrayContainer")
-ArrayOrContainerOrScalar: TypeAlias = "Array | ArrayContainer | ScalarLike"
-ArrayOrArithContainerOrScalar: TypeAlias = "Array | ArithArrayContainer | ScalarLike"
-ArrayOrContainerOrScalarT = TypeVar(
-        "ArrayOrContainerOrScalarT",
-        bound=ArrayOrContainerOrScalar)
-ArrayOrArithContainerOrScalarT = TypeVar(
-        "ArrayOrArithContainerOrScalarT",
-        bound=ArrayOrArithContainerOrScalar)
-ArrayOrContainerOrScalarTc = TypeVar(
-        "ArrayOrContainerOrScalarTc",
-        ScalarLike, Array, "ArrayContainer", "ArithArrayContainer")
-ArrayOrArithContainerOrScalarTc = TypeVar(
-        "ArrayOrArithContainerOrScalarTc",
-        ScalarLike, Array, "ArithArrayContainer")
+_EMPTY_TAG_SET: frozenset[Tag] = frozenset()
 
 
-ContainerOrScalarT = TypeVar("ContainerOrScalarT", bound="ArrayContainer | ScalarLike")
+@dataclasses.dataclass(frozen=True, eq=False, repr=False)
+class SparseMatrix(ABC):
+    shape: tuple[int, int]
+    tags: ToTagSetConvertible = dataclasses.field(kw_only=True)
+    axes: tuple[ToTagSetConvertible, ...] = dataclasses.field(kw_only=True)
+    _actx: ArrayContext = dataclasses.field(kw_only=True)
+
+    def __matmul__(self, other: ArrayOrContainer) -> ArrayOrContainer:
+        return self._actx.sparse_matmul(self, other)
 
 
-NumpyOrContainerOrScalar = Union[np.ndarray, "ArrayContainer", ScalarLike]
-
-# }}}
+@dataclasses.dataclass(frozen=True, eq=False, repr=False)
+class CSRMatrix(SparseMatrix):
+    elem_values: Array
+    elem_col_indices: Array
+    row_starts: Array
 
 
 # {{{ ArrayContext
@@ -297,6 +200,8 @@ class ArrayContext(ABC):
     .. automethod:: to_numpy
     .. automethod:: call_loopy
     .. automethod:: einsum
+    .. automethod:: make_csr_matrix
+    .. automethod:: sparse_matmul
     .. attribute:: np
 
          Provides access to a namespace that serves as a work-alike to
@@ -322,29 +227,34 @@ class ArrayContext(ABC):
         with :func:`isinstance`. Other uses are not allowed. This allows
         for 'types' with overridden :meth:`type.__instancecheck__`.
 
+    .. automethod:: is_array_type
     .. automethod:: freeze
     .. automethod:: thaw
     .. automethod:: freeze_thaw
     .. automethod:: tag
     .. automethod:: tag_axis
     .. automethod:: compile
+    .. automethod:: outline
     """
 
     array_types: tuple[type, ...] = ()
+
+    np: BaseFakeNumpyNamespace
 
     def __init__(self) -> None:
         self.np = self._get_fake_numpy_namespace()
 
     @abstractmethod
-    def _get_fake_numpy_namespace(self) -> Any:
+    def _get_fake_numpy_namespace(self) -> BaseFakeNumpyNamespace:
         ...
 
+    @override
     def __hash__(self) -> int:
         raise TypeError(f"unhashable type: '{type(self).__name__}'")
 
     def zeros(self,
               shape: int | tuple[int, ...],
-              dtype: np.dtype[Any]) -> Array:
+              dtype: DTypeLike) -> Array:
         warn(f"{type(self).__name__}.zeros is deprecated and will stop "
             "working in 2025. Use actx.np.zeros instead.",
             DeprecationWarning, stacklevel=2)
@@ -356,7 +266,11 @@ class ArrayContext(ABC):
         ...
 
     @overload
-    def from_numpy(self, array: ContainerOrScalarT) -> ContainerOrScalarT:
+    def from_numpy(self, array: ScalarLike) -> Array:
+        ...
+
+    @overload
+    def from_numpy(self, array: ArrayContainerT) -> ArrayContainerT:
         ...
 
     @abstractmethod
@@ -395,7 +309,7 @@ class ArrayContext(ABC):
     @abstractmethod
     def call_loopy(self,
                    t_unit: loopy.TranslationUnit,
-                   **kwargs: Any) -> dict[str, Array]:
+                   **kwargs: Any) -> Mapping[str, Array]:
         """Execute the :mod:`loopy` program *program* on the arguments
         *kwargs*.
 
@@ -456,6 +370,8 @@ class ArrayContext(ABC):
         metadata, return a version of *array* with the *tags* applied. *array*
         itself is not modified. When working with array containers, the
         tags are applied to each leaf of the container.
+
+        Tagging is best-effort. Untaggable types will be returned as-is.
 
         See :ref:`metadata` as well as application-specific metadata types.
 
@@ -538,6 +454,162 @@ class ArrayContext(ABC):
         )["out"]
         return self.tag(tagged, out_ary)
 
+    def make_csr_matrix(
+            self,
+            shape: tuple[int, int],
+            elem_values: Array,
+            elem_col_indices: Array,
+            row_starts: Array,
+            *,
+            tags: ToTagSetConvertible = _EMPTY_TAG_SET,
+            axes: tuple[ToTagSetConvertible, ...] | None = None) -> CSRMatrix:
+        """Return a sparse matrix in compressed sparse row (CSR) format, to be used
+        with :meth:`sparse_matmul`.
+
+        :arg shape: the (two-dimensional) shape of the matrix
+        :arg elem_values: a one-dimensional array containing the values of all of the
+            nonzero entries of the matrix, grouped by row.
+        :arg elem_col_indices: a one-dimensional array containing the column index
+            values corresponding to each entry in *elem_values*.
+        :arg row_starts: a one-dimensional array of length ``nrows+1``, where each entry
+            gives the starting index in *elem_values* and *elem_col_indices* for the
+            given row, with the last entry being equal to ``len(elem_values)``.
+        """
+        if axes is None:
+            axes = (frozenset(), frozenset())
+
+        return CSRMatrix(
+            shape, elem_values, elem_col_indices, row_starts,
+            tags=tags, axes=axes,
+            _actx=self)
+
+    @memoize_method
+    def _get_csr_matmul_prg(self, out_ndim: int) -> loopy.TranslationUnit:
+        import loopy as lp
+
+        out_extra_inames = tuple(f"i{n}" for n in range(1, out_ndim))
+        out_inames = ("irow", *out_extra_inames)
+        out_inames_set = frozenset(out_inames)
+
+        out_extra_shape_comp_names = tuple(f"n{n}" for n in range(1, out_ndim))
+        out_shape_comp_names = ("nrows", *out_extra_shape_comp_names)
+
+        domains: list[str] = []
+        domains.extend(("{ [" + ",".join(out_inames) + "] : " + " and ".join(
+            f"0 <= {iname} < {shape_comp_name}"
+            for iname, shape_comp_name
+            in zip(out_inames, out_shape_comp_names, strict=True))
+        + " }", "{ [iel] : iel_lbound <= iel < iel_ubound }"))
+
+        temporary_variables: Mapping[str, lp.TemporaryVariable] = {
+            "iel_lbound": lp.TemporaryVariable(
+                "iel_lbound",
+                shape=(),
+                ),
+            "iel_ubound": lp.TemporaryVariable(
+                "iel_ubound",
+                shape=(),
+                )}
+
+        from loopy.kernel.instruction import make_assignment
+        from pymbolic import var
+        instructions: list[lp.Assignment | lp.CallInstruction] = [
+            make_assignment(
+                (var("iel_lbound"),),
+                var("row_starts")[var("irow")],
+                id="insn0",
+                within_inames=out_inames_set),
+            make_assignment(
+                (var("iel_ubound"),),
+                var("row_starts")[var("irow") + 1],
+                id="insn1",
+                within_inames=out_inames_set),
+            make_assignment(
+                (var("out")[tuple(var(iname) for iname in out_inames)],),
+                lp.Reduction(
+                    "sum",
+                    (var("iel"),),
+                    var("elem_values")[var("iel"),]
+                    * var("array")[(
+                        var("elem_col_indices")[var("iel"),],
+                        *(var(iname) for iname in out_extra_inames))]),
+                id="insn2",
+                within_inames=out_inames_set,
+                depends_on=frozenset({"insn0", "insn1"}))]
+
+        from loopy.version import MOST_RECENT_LANGUAGE_VERSION
+
+        from .loopy import _DEFAULT_LOOPY_OPTIONS
+
+        knl = lp.make_kernel(
+            domains=domains,
+            instructions=instructions,
+            temporary_variables=temporary_variables,
+            kernel_data=[
+                lp.ValueArg("nrows", is_input=True),
+                lp.ValueArg("ncols", is_input=True),
+                lp.ValueArg("nels", is_input=True),
+                *(
+                    lp.ValueArg(shape_comp_name, is_input=True)
+                    for shape_comp_name in out_extra_shape_comp_names),
+                lp.GlobalArg("elem_values", shape=(var("nels"),), is_input=True),
+                lp.GlobalArg("elem_col_indices", shape=(var("nels"),), is_input=True),
+                lp.GlobalArg("row_starts", shape=lp.auto, is_input=True),
+                lp.GlobalArg(
+                    "array",
+                    shape=(
+                        var("ncols"),
+                        *(
+                            var(shape_comp_name)
+                            for shape_comp_name in out_extra_shape_comp_names),),
+                    is_input=True),
+                lp.GlobalArg(
+                    "out",
+                    shape=(
+                        var("nrows"),
+                        *(
+                            var(shape_comp_name)
+                            for shape_comp_name in out_extra_shape_comp_names),),
+                    is_input=False),
+                ...],
+            name="csr_matmul_kernel",
+            lang_version=MOST_RECENT_LANGUAGE_VERSION,
+            options=_DEFAULT_LOOPY_OPTIONS,
+            default_order=lp.auto,
+            default_offset=lp.auto,
+            )
+
+        idx_dtype = knl.default_entrypoint.index_dtype
+
+        return lp.add_and_infer_dtypes(
+            knl,
+            {
+                ",".join([
+                    "ncols", "nrows", "nels",
+                    *out_extra_shape_comp_names]): idx_dtype,
+                "elem_col_indices,row_starts": idx_dtype})
+
+    def sparse_matmul(
+            self, x1: SparseMatrix, x2: ArrayOrContainer) -> ArrayOrContainer:
+        """Multiply a sparse matrix by an array.
+
+        :arg x1: the sparse matrix.
+        :arg x2: the array.
+        """
+        if isinstance(x1, CSRMatrix):
+            def _matmul(ary: ArrayOrScalar) -> ArrayOrScalar:
+                assert self.is_array_type(ary)
+                prg = self._get_csr_matmul_prg(len(ary.shape))
+                return self.call_loopy(
+                    prg, elem_values=x1.elem_values,
+                    elem_col_indices=x1.elem_col_indices,
+                    row_starts=x1.row_starts, array=ary)["out"]
+
+            return cast("ArrayOrContainer", rec_map_container(_matmul, x2))
+
+        else:
+            raise TypeError(f"unrecognized sparse matrix type '{type(x1).__name__}'")
+
     @abstractmethod
     def clone(self) -> Self:
         """If possible, return a version of *self* that is semantically
@@ -557,7 +629,9 @@ class ArrayContext(ABC):
             "setup-only" array context "leaks" into the application.
         """
 
-    def compile(self, f: Callable[..., Any]) -> Callable[..., Any]:
+    def compile(self,
+                f: Callable[P, ArrayOrArithContainerOrScalarT]
+            ) -> Callable[P, ArrayOrArithContainerOrScalarT]:
         """Compiles *f* for repeated use on this array context. *f* is expected
         to be a `pure function <https://en.wikipedia.org/wiki/Pure_function>`__
         performing an array computation.
@@ -576,6 +650,29 @@ class ArrayContext(ABC):
         :return: a function with the same signature as *f*.
         """
         return f
+
+    def outline(self,
+                f: Callable[P, ArrayOrContainerOrScalarT],
+                *,
+                id: Hashable | None = None  # pyright: ignore[reportUnusedParameter]
+            ) -> Callable[P, ArrayOrContainerOrScalarT]:
+        """
+        Returns a drop-in-replacement for *f*. The behavior of the returned
+        callable is specific to the derived class.
+
+        The reason for the existence of such a routine is mainly for
+        arraycontexts that allow a lazy mode of execution. In such
+        arraycontexts, the computations within *f* maybe staged to potentially
+        enable additional compiler transformations. See
+        :func:`pytato.trace_call` or :func:`jax.named_call` for examples.
+
+        :arg f: the function executing the computation to be staged.
+        :return: a function with the same signature as *f*.
+        """
+        return f
+
+    def is_array_type(self, obj: object) -> TypeIs[Array]:
+        return isinstance(obj, self.array_types)
 
     # undocumented for now
     @property
@@ -604,12 +701,15 @@ class ArrayContext(ABC):
 # }}}
 
 
+ArrayContextFactory: TypeAlias = Callable[[], ArrayContext]
+
+
 # {{{ tagging helpers
 
 def tag_axes(
         actx: ArrayContext,
         dim_to_tags: Mapping[int, ToTagSetConvertible],
-        ary: ArrayT) -> ArrayT:
+        ary: ArrayOrContainerOrScalarT) -> ArrayOrContainerOrScalarT:
     """
     Return a copy of *ary* with the axes in *dim_to_tags* tagged with their
     corresponding tags. Equivalent to repeated application of

@@ -31,27 +31,49 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 from warnings import warn
 
 import numpy as np
+from typing_extensions import Self, override
 
-from pytools.tag import ToTagSetConvertible
+from pytools import memoize_method
 
-from arraycontext.container.traversal import rec_map_array_container, with_array_context
+from arraycontext.container.traversal import (
+    rec_map_array_container,
+    rec_map_container,
+    with_array_context,
+)
 from arraycontext.context import (
-    Array,
     ArrayContext,
-    ArrayOrContainer,
-    ScalarLike,
     UntransformedCodeWarning,
+)
+from arraycontext.typing import (
+    Array,
+    ArrayOrContainerOrScalar,
+    ArrayOrContainerOrScalarT,
+    ArrayOrContainerT as ArrayOrContainerT,
+    ArrayOrScalar,
+    ContainerOrScalarT,
+    NumpyOrContainerOrScalar,
+    ScalarLike,
+    is_scalar_like,
 )
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from numpy.typing import DTypeLike, NDArray
+
     import loopy as lp
-    import pyopencl
+    import pyopencl as cl
+    import pyopencl.array as cl_array
+    from loopy import TranslationUnit
+    from pytools.tag import ToTagSetConvertible
+
+    from arraycontext.impl.pyopencl.taggable_cl_array import TaggableCLArray
+    from arraycontext.typing import ArrayContainerT
 
 
 # {{{ PyOpenCLArrayContext
@@ -81,9 +103,17 @@ class PyOpenCLArrayContext(ArrayContext):
     .. automethod:: transform_loopy_program
     """
 
+    context: cl.Context
+    queue: cl.CommandQueue
+    allocator: cl_array.Allocator | None
+
+    _force_device_scalars: Literal[True]
+    _passed_force_device_scalars: bool
+    _wait_event_queue_length: int
+
     def __init__(self,
-            queue: pyopencl.CommandQueue,
-            allocator: pyopencl.tools.AllocatorBase | None = None,
+            queue: cl.CommandQueue,
+            allocator: cl_array.Allocator | None = None,
             wait_event_queue_length: int | None = None,
             force_device_scalars: bool | None = None) -> None:
         r"""
@@ -122,7 +152,7 @@ class PyOpenCLArrayContext(ArrayContext):
         super().__init__()
         self.context = queue.context
         self.queue = queue
-        self.allocator = allocator if allocator else None
+        self.allocator = allocator or None
         if wait_event_queue_length is None:
             wait_event_queue_length = 10
 
@@ -151,21 +181,24 @@ class PyOpenCLArrayContext(ArrayContext):
                         stacklevel=2)
 
         self._loopy_transform_cache: \
-                dict[lp.TranslationUnit, lp.TranslationUnit] = {}
+                dict[lp.TranslationUnit, lp.ExecutorBase] = {}
 
         # TODO: Ideally this should only be `(TaggableCLArray,)`, but
         # that would break the logic in the downstream users.
         self.array_types = (cl_array.Array,)
 
+    @override
     def _get_fake_numpy_namespace(self):
         from arraycontext.impl.pyopencl.fake_numpy import PyOpenCLFakeNumpyNamespace
         return PyOpenCLFakeNumpyNamespace(self)
 
-    def _rec_map_container(
-            self, func: Callable[[Array], Array], array: ArrayOrContainer,
-            allowed_types: tuple[type, ...] | None = None, *,
-            default_scalar: ScalarLike | None = None,
-            strict: bool = False) -> ArrayOrContainer:
+    def _rec_map_container(self,
+                func: Callable[[Array], Array],
+                array: ArrayOrContainerOrScalarT,
+                allowed_types: tuple[type, ...] | None = None, *,
+                default_scalar: ScalarLike | None = None,
+                strict: bool = False
+            ) -> ArrayOrContainerOrScalarT:
         import arraycontext.impl.pyopencl.taggable_cl_array as tga
 
         if allowed_types is None:
@@ -173,17 +206,17 @@ class PyOpenCLArrayContext(ArrayContext):
             # is completely removed
             allowed_types = (tga.TaggableCLArray,)
 
-        def _wrapper(ary):
+        def _wrapper(ary: ArrayOrContainerOrScalar) -> ArrayOrContainerOrScalar:
             if isinstance(ary, allowed_types):
-                return func(ary)
+                return func(cast("Array", ary))
             elif not strict and isinstance(ary, self.array_types):
                 from warnings import warn
                 warn(f"Invoking {type(self).__name__}.{func.__name__[1:]} with "
                     f"{type(ary).__name__} will be unsupported in 2023. Use "
                     "'to_tagged_cl_array' to convert instances to TaggableCLArray.",
                     DeprecationWarning, stacklevel=2)
-                return func(tga.to_tagged_cl_array(ary))
-            elif np.isscalar(ary):
+                return func(tga.to_tagged_cl_array(cast("cl_array.Array", ary)))
+            elif is_scalar_like(ary):
                 if default_scalar is None:
                     return ary
                 else:
@@ -194,54 +227,136 @@ class PyOpenCLArrayContext(ArrayContext):
                     f"an unsupported array type: got '{type(ary).__name__}', "
                     f"but expected one of {allowed_types}")
 
-        return rec_map_array_container(_wrapper, array)
+        return cast("ArrayOrContainerOrScalarT",
+                rec_map_array_container(_wrapper, array))
 
     # {{{ ArrayContext interface
 
-    def from_numpy(self, array):
+    @overload
+    def from_numpy(self, array: NDArray[Any]) -> Array:
+        ...
+
+    @overload
+    def from_numpy(self, array: ScalarLike) -> Array:
+        ...
+
+    @overload
+    def from_numpy(self, array: ArrayContainerT) -> ArrayContainerT:
+        ...
+
+    @override
+    def from_numpy(self,
+                   array: NumpyOrContainerOrScalar
+                   ) -> ArrayOrContainerOrScalar:
         import arraycontext.impl.pyopencl.taggable_cl_array as tga
 
-        def _from_numpy(ary):
+        def _from_numpy(ary: NDArray[Any]):
             return tga.to_device(self.queue, ary, allocator=self.allocator)
 
         return with_array_context(
-            self._rec_map_container(_from_numpy, array, (np.ndarray,), strict=True),
+            self._rec_map_container(_from_numpy, array, (np.ndarray,), strict=True),  # pyright: ignore[reportArgumentType]
             actx=self)
 
-    def to_numpy(self, array):
+    @overload
+    def to_numpy(self, array: Array) -> np.ndarray:
+        ...
+
+    @overload
+    def to_numpy(self, array: ContainerOrScalarT) -> ContainerOrScalarT:
+        ...
+
+    @memoize_method
+    def _get_to_numpy_noncontiguous_copy_kernel(
+        self, dtype: DTypeLike, ndim: int
+    ) -> lp.TranslationUnit:
+        """
+        Returns a translation unit containing a loopy kernel that:
+
+        - Accepts a PyOpenCL array ``inp`` with per-axis strides exposed as
+          ``s0, s1, ..., s{ndim-1}``.
+        - Produces a contiguous, row-major (C-order) output array ``output`` of
+          the same shape, with elements copied from the corresponding
+          coordinates in ``input``.
+        """
+
+        import loopy as lp
+
+        from arraycontext.loopy import _DEFAULT_LOOPY_OPTIONS
+
+        t_unit = lp.make_copy_kernel(
+            ["c"] * ndim, [f"stride:s{i}" for i in range(ndim)]
+        )
+        t_unit = lp.add_dtypes(t_unit, {"input": dtype})
+        new_args = [
+            *t_unit.default_entrypoint.args,
+            *[lp.ValueArg(f"s{i}", dtype=np.uint64) for i in range(ndim)],
+        ]
+        t_unit = t_unit.with_kernel(t_unit.default_entrypoint.copy(args=new_args))
+        t_unit = lp.set_options(t_unit, _DEFAULT_LOOPY_OPTIONS)
+        return t_unit
+
+    @override
+    def to_numpy(self,
+                 array: ArrayOrContainerOrScalar
+                 ) -> NumpyOrContainerOrScalar:
         def _to_numpy(ary):
-            return ary.get(queue=self.queue)
+            if ary.flags.forc:
+                # pyopencl supports host transfers only for contiguous arrays.
+                return ary.get(queue=self.queue)
+
+            result = self.call_loopy(
+                self._get_to_numpy_noncontiguous_copy_kernel(ary.dtype, ary.ndim),
+                input=ary,
+                **{
+                    f"s{i}": stride // ary.dtype.itemsize
+                    for i, stride in enumerate(ary.strides)
+                },
+            )["output"]
+            return result.get(queue=self.queue)
 
         return with_array_context(
             self._rec_map_container(_to_numpy, array),
             actx=None)
 
-    def freeze(self, array):
+    @override
+    def freeze(self, array: ArrayOrContainerOrScalarT) -> ArrayOrContainerOrScalarT:
         def _freeze(ary):
             ary.finish()
             return ary.with_queue(None)
 
         return with_array_context(self._rec_map_container(_freeze, array), actx=None)
 
-    def thaw(self, array):
+    @override
+    def thaw(self, array: ArrayOrContainerOrScalarT) -> ArrayOrContainerOrScalarT:
         def _thaw(ary):
             return ary.with_queue(self.queue)
 
         return with_array_context(self._rec_map_container(_thaw, array), actx=self)
 
-    def tag(self, tags: ToTagSetConvertible, array):
+    @override
+    def tag(self,
+            tags: ToTagSetConvertible,
+            array: ArrayOrContainerOrScalarT) -> ArrayOrContainerOrScalarT:
         def _tag(ary):
             return ary.tagged(tags)
 
         return self._rec_map_container(_tag, array)
 
-    def tag_axis(self, iaxis: int, tags: ToTagSetConvertible, array):
-        def _tag_axis(ary):
-            return ary.with_tagged_axis(iaxis, tags)
+    @override
+    def tag_axis(self,
+                 iaxis: int, tags: ToTagSetConvertible,
+                 array: ArrayOrContainerOrScalarT) -> ArrayOrContainerOrScalarT:
+        def _tag_axis(ary: ArrayOrScalar) -> ArrayOrScalar:
+            return cast("TaggableCLArray", ary).with_tagged_axis(iaxis, tags)
 
-        return self._rec_map_container(_tag_axis, array)
+        return cast("ArrayOrContainerOrScalarT",
+                    rec_map_container(_tag_axis, array))
 
-    def call_loopy(self, t_unit, **kwargs):
+    @override
+    def call_loopy(self,
+                t_unit: TranslationUnit,
+                **kwargs: Any,
+            ) -> Mapping[str, TaggableCLArray]:
         try:
             executor = self._loopy_transform_cache[t_unit]
         except KeyError:
@@ -266,7 +381,8 @@ class PyOpenCLArrayContext(ArrayContext):
         # FIXME: Inherit loopy tags for these arrays
         return {name: tga.to_tagged_cl_array(ary) for name, ary in result.items()}
 
-    def clone(self):
+    @override
+    def clone(self) -> Self:
         if self._passed_force_device_scalars:
             return type(self)(self.queue, self.allocator,
                     wait_event_queue_length=self._wait_event_queue_length,
@@ -293,8 +409,6 @@ class PyOpenCLArrayContext(ArrayContext):
                 "to build on.",
                 UntransformedCodeWarning, stacklevel=2)
 
-        # accommodate loopy with and without kernel callables
-
         import loopy as lp
         default_entrypoint = t_unit.default_entrypoint
         options = default_entrypoint.options
@@ -319,9 +433,7 @@ class PyOpenCLArrayContext(ArrayContext):
 
         if inner_iname is not None:
             t_unit = lp.split_iname(t_unit, inner_iname, 16, inner_tag="l.0")
-        t_unit = lp.tag_inames(t_unit, {outer_iname: "g.0"})
-
-        return t_unit
+        return lp.tag_inames(t_unit, {outer_iname: "g.0"})
 
     # }}}
 

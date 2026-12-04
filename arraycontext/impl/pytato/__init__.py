@@ -52,38 +52,57 @@ THE SOFTWARE.
 """
 
 import abc
-import sys
-from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+from typing_extensions import override
 
-from pytools import memoize_method
+from pytools import memoize_in, memoize_method
 from pytools.tag import Tag, ToTagSetConvertible, normalize_tags
 
-from arraycontext.container.traversal import rec_map_array_container, with_array_context
+from arraycontext.container.traversal import (
+    rec_map_container,
+    with_array_context,
+)
 from arraycontext.context import (
-    Array,
     ArrayContext,
-    ArrayOrContainer,
-    ScalarLike,
+    CSRMatrix,
+    P,
+    SparseMatrix,
     UntransformedCodeWarning,
 )
 from arraycontext.metadata import NameHint
+from arraycontext.typing import (
+    Array,
+    ArrayOrArithContainerOrScalarT,
+    ArrayOrContainer,
+    ArrayOrContainerOrScalarT,
+    ArrayOrScalar,
+    ScalarLike,
+    is_scalar_like,
+)
 
 
 if TYPE_CHECKING:
-    import loopy as lp
-    import pytato
+    from collections.abc import Callable, Hashable, Mapping
 
-if getattr(sys, "_BUILDING_SPHINX_DOCS", False):
+    import jax.numpy as jnp
+    import loopy as lp
     import pyopencl as cl
+    import pyopencl.array as cl_array
+    import pytato
+    import pytato as pt
+    from loopy import TranslationUnit
+
+    from arraycontext.container import SerializationKey
 
 import logging
 
 
 logger = logging.getLogger(__name__)
+
+_EMPTY_TAG_SET: frozenset[Tag] = frozenset()
 
 
 # {{{ tag conversion
@@ -116,7 +135,7 @@ def _preprocess_array_tags(tags: ToTagSetConvertible) -> frozenset[Tag]:
 # }}}
 
 
-class _NotOnlyDataWrappers(Exception):  # noqa: N818
+class _NotOnlyDataWrappers(Exception):  # ruff:ignore[error-suffix-on-exception-name]
     pass
 
 
@@ -148,11 +167,11 @@ class _BasePytatoArrayContext(ArrayContext, abc.ABC):
         """
         super().__init__()
 
-        import pytato as pt
-        self._freeze_prg_cache: dict[pt.DictOfNamedArrays, lp.TranslationUnit] = {}
+        self._freeze_prg_cache: dict[
+            pt.AbstractResultWithNamedArrays, lp.TranslationUnit] = {}
         self._dag_transform_cache: dict[
-                pt.DictOfNamedArrays,
-                tuple[pt.DictOfNamedArrays, str]] = {}
+                pt.AbstractResultWithNamedArrays,
+                tuple[pt.AbstractResultWithNamedArrays, str]] = {}
 
         if compile_trace_callback is None:
             def _compile_trace_callback(what, stage, ir):
@@ -166,16 +185,54 @@ class _BasePytatoArrayContext(ArrayContext, abc.ABC):
         from arraycontext.impl.pytato.fake_numpy import PytatoFakeNumpyNamespace
         return PytatoFakeNumpyNamespace(self)
 
-    @abc.abstractproperty
+    @property
+    @abc.abstractmethod
     def _frozen_array_types(self) -> tuple[type, ...]:
         """
         Returns valid frozen array types for the array context.
         """
 
+    def _rec_map_container(self,
+               func: Callable[[Array], Array],
+               array: ArrayOrContainerOrScalarT,
+               allowed_types: tuple[type, ...] | None = None, *,
+               default_scalar: ScalarLike | None = None,
+            ) -> ArrayOrContainerOrScalarT:
+        if allowed_types is None:
+            allowed_types = self.array_types
+
+        def _wrapper(ary: ArrayOrScalar) -> ArrayOrScalar:
+            if isinstance(ary, allowed_types):
+                return func(cast("Array", ary))
+            elif is_scalar_like(ary):
+                if default_scalar is None:
+                    return ary
+                else:
+                    return np.array(ary).dtype.type(default_scalar)
+            else:
+                raise TypeError(
+                    f"{type(self).__name__}.{func.__name__[1:]} invoked with "
+                    f"an unsupported array type: got '{type(ary).__name__}', "
+                    f"but expected one of {allowed_types}")
+
+        return cast(
+            "ArrayOrContainerOrScalarT",
+            rec_map_container(_wrapper, array))
+
+    @override
+    def tag_axis(self,
+                 iaxis: int, tags: ToTagSetConvertible,
+                 array: ArrayOrContainerOrScalarT) -> ArrayOrContainerOrScalarT:
+        def _tag_axis(ary: ArrayOrScalar) -> ArrayOrScalar:
+            return cast("pt.Array", ary).with_tagged_axis(iaxis, tags)
+
+        return cast("ArrayOrContainerOrScalarT",
+                    rec_map_container(_tag_axis, array))
+
     # {{{ compilation
 
-    def transform_dag(self, dag: pytato.DictOfNamedArrays
-                      ) -> pytato.DictOfNamedArrays:
+    def transform_dag(self, dag: pytato.AbstractResultWithNamedArrays
+                      ) -> pytato.AbstractResultWithNamedArrays:
         """
         Returns a transformed version of *dag*. Sub-classes are supposed to
         override this method to implement context-specific transformations on
@@ -205,10 +262,6 @@ class _BasePytatoArrayContext(ArrayContext, abc.ABC):
 
         return t_unit
 
-    @abc.abstractmethod
-    def einsum(self, spec, *args, arg_names=None, tagged=()):
-        pass
-
     # }}}
 
     # {{{ properties
@@ -230,6 +283,33 @@ class _BasePytatoArrayContext(ArrayContext, abc.ABC):
 
     # }}}
 
+    @override
+    def outline(self,
+                f: Callable[P, ArrayOrContainerOrScalarT],
+                *,
+                id: Hashable | None = None,
+                tags: frozenset[Tag] = _EMPTY_TAG_SET,
+            ) -> Callable[P, ArrayOrContainerOrScalarT]:
+        from pytato.tags import FunctionIdentifier
+
+        from .outline import OutlinedCall
+        id = id or getattr(f, "__name__", None)
+        if id is not None:
+            tags = tags | {FunctionIdentifier(id)}
+
+        # FIXME Ideally, the ParamSpec P should be bounded by ArrayOrContainerOrScalar,
+        # but this is not currently possible:
+        # https://github.com/python/typing/issues/1027
+
+        # FIXME An aspect of this that's a bit of a lie is that the types
+        # coming out of the outlined function are not guaranteed to be the same
+        # as the ones that the un-outlined function would return. That said,
+        # if f is written only in terms of the array context types (Array, ScalarLike,
+        # containers), this is close enough to being true that I'm willing
+        # to take responsibility. -AK, 2025-06-30
+        return cast("Callable[P, ArrayOrContainerOrScalarT]",
+                    cast("object", OutlinedCall(self, f, tags)))
+
 # }}}
 
 
@@ -240,8 +320,8 @@ class _BasePytatoArrayContext(ArrayContext, abc.ABC):
 class ProfileEvent:
     """Holds a profile event that has not been collected by the profiler yet."""
 
-    start_cl_event: cl._cl.Event
-    stop_cl_event: cl._cl.Event
+    start_cl_event: cl.Event
+    stop_cl_event: cl.Event
     t_unit_name: str
 
 
@@ -265,8 +345,18 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
 
     .. automethod:: compile
     """
+    context: cl.Context
+    queue: cl.CommandQueue
+    allocator: cl_array.Allocator
+    using_svm: bool | None
+    profile_kernels: bool
+
+    _force_svm_arg_limit: int | None
+
     def __init__(
-            self, queue: cl.CommandQueue, allocator=None, *,
+            self, queue: cl.CommandQueue,
+            allocator: cl_array.Allocator | None = None,
+            *,
             use_memory_pool: bool | None = None,
             compile_trace_callback: Callable[[Any, str, Any], None] | None = None,
             profile_kernels: bool = False,
@@ -390,34 +480,6 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
         import pyopencl.array as cla
         return (cla.Array,)
 
-    def _rec_map_container(
-            self, func: Callable[[Array], Array], array: ArrayOrContainer,
-            allowed_types: tuple[type, ...] | None = None, *,
-            default_scalar: ScalarLike | None = None,
-            strict: bool = False) -> ArrayOrContainer:
-        import pytato as pt
-
-        import arraycontext.impl.pyopencl.taggable_cl_array as tga
-
-        if allowed_types is None:
-            allowed_types = (pt.Array, tga.TaggableCLArray)
-
-        def _wrapper(ary):
-            if isinstance(ary, allowed_types):
-                return func(ary)
-            elif np.isscalar(ary):
-                if default_scalar is None:
-                    return ary
-                else:
-                    return np.array(ary).dtype.type(default_scalar)
-            else:
-                raise TypeError(
-                    f"{func.__qualname__} invoked with "
-                    f"an unsupported array type: got '{type(ary).__name__}', "
-                    f"but expected one of {allowed_types}")
-
-        return rec_map_array_container(_wrapper, array)
-
     # {{{ ArrayContext interface
 
     def from_numpy(self, array):
@@ -425,13 +487,13 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
 
         import arraycontext.impl.pyopencl.taggable_cl_array as tga
 
-        def _from_numpy(ary):
+        def _from_numpy(ary: np.ndarray[Any, Any]) -> pt.Array:
             return pt.make_data_wrapper(
                 tga.to_device(self.queue, ary, allocator=self.allocator)
                 )
 
         return with_array_context(
-            self._rec_map_container(_from_numpy, array, (np.ndarray,), strict=True),
+            self._rec_map_container(_from_numpy, array, (np.ndarray,)),
             actx=self)
 
     def to_numpy(self, array):
@@ -490,7 +552,8 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
         else:
             return super().get_target()
 
-    def freeze(self, array):
+    @override
+    def freeze(self, array: ArrayOrContainerOrScalarT) -> ArrayOrContainerOrScalarT:
         if np.isscalar(array):
             return array
 
@@ -502,8 +565,8 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
             TaggableCLArray,
             to_tagged_cl_array,
         )
-        from arraycontext.impl.pytato.compile import _ary_container_key_stringifier
         from arraycontext.impl.pytato.utils import (
+            _ary_container_key_stringifier,
             _normalize_pt_expr,
             get_cl_axes_from_pt_axes,
         )
@@ -513,10 +576,13 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
         key_to_pt_arrays: dict[str, pt.Array] = {}
 
         def _record_leaf_ary_in_dict(
-                key: tuple[Any, ...],
-                ary: cla.Array | TaggableCLArray | pt.Array) -> None:
+                key: tuple[SerializationKey, ...],
+                ary: ArrayOrScalar) -> ArrayOrScalar:
             key_str = "_ary" + _ary_container_key_stringifier(key)
+            if not isinstance(ary, cla.Array | TaggableCLArray | pt.Array):
+                raise TypeError(f"expected one of array_types, got {type(ary)}")
             array_as_dict[key_str] = ary
+            return ary
 
         rec_keyed_map_array_container(_record_leaf_ary_in_dict, array)
 
@@ -554,7 +620,10 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
 
         # }}}
 
-        def _to_frozen(key: tuple[Any, ...], ary) -> TaggableCLArray:
+        def _to_frozen(
+                    key: tuple[SerializationKey, ...],
+                    ary: ArrayOrScalar
+                ) -> ArrayOrScalar:
             key_str = "_ary" + _ary_container_key_stringifier(key)
             return key_to_frozen_subary[key_str]
 
@@ -564,10 +633,14 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
                     rec_keyed_map_array_container(_to_frozen, array),
                     actx=None)
 
-        pt_dict_of_named_arrays = pt.make_dict_of_named_arrays(
-                key_to_pt_arrays)
-        normalized_expr, bound_arguments = _normalize_pt_expr(
-                pt_dict_of_named_arrays)
+        dag = pt.transform.deduplicate(
+            pt.make_dict_of_named_arrays(key_to_pt_arrays))
+
+        # FIXME: Remove this if/when _normalize_pt_expr gets support for functions
+        dag = pt.tag_all_calls_to_be_inlined(dag)
+        dag = pt.inline_calls(dag)
+
+        normalized_expr, bound_arguments = _normalize_pt_expr(dag)
 
         try:
             pt_prg = self._freeze_prg_cache[normalized_expr]
@@ -579,7 +652,7 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
                 transformed_dag = self.transform_dag(normalized_expr)
 
                 from pytato.tags import PrefixNamed
-                name_hint_tags = []
+                name_hint_tags: list[PrefixNamed] = []
                 for subary in key_to_pt_arrays.values():
                     name_hint_tags.extend(subary.tags_of_type(PrefixNamed))
 
@@ -589,6 +662,12 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
                 # All name_hint_tags shared at least some common prefix.
                 function_name = f"frozen_{name_hint}" if name_hint else "frozen_result"
 
+                self._compile_trace_callback(
+                        function_name, "frozen-expr", normalized_expr)
+
+                self._compile_trace_callback(
+                        function_name, "post_transform_dag", transformed_dag)
+
                 self._dag_transform_cache[normalized_expr] = (
                         transformed_dag, function_name)
 
@@ -596,13 +675,30 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
             opts = _DEFAULT_LOOPY_OPTIONS
             assert opts.return_dict
 
+            self._compile_trace_callback(
+                    function_name, "pre_generate_loopy", transformed_dag)
+
             pt_prg = pt.generate_loopy(transformed_dag,
                                        options=opts,
                                        function_name=function_name,
                                        target=self.get_target()
                                        ).bind_to_context(self.context)
+
+            self._compile_trace_callback(
+                    function_name, "post_generate_loopy", pt_prg)
+
+            self._compile_trace_callback(
+                    function_name, "pre_transform_loopy_program", pt_prg)
+
             pt_prg = pt_prg.with_transformed_translation_unit(
                     self.transform_loopy_program)
+
+            self._compile_trace_callback(
+                    function_name, "post_transform_loopy_program", pt_prg)
+
+            self._compile_trace_callback(
+                    function_name, "final", pt_prg)
+
             self._freeze_prg_cache[normalized_expr] = pt_prg
         else:
             transformed_dag, function_name = (
@@ -642,10 +738,11 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
         import arraycontext.impl.pyopencl.taggable_cl_array as tga
         from .utils import get_pt_axes_from_cl_axes
 
-        def _thaw(ary):
-            return pt.make_data_wrapper(ary.with_queue(self.queue),
-                                        axes=get_pt_axes_from_cl_axes(ary.axes),
-                                        tags=ary.tags)
+        def _thaw(ary: tga.TaggableCLArray) -> pt.Array:
+            return pt.make_data_wrapper(
+                ary.with_queue(self.queue),
+                axes=get_pt_axes_from_cl_axes(ary.axes),
+                tags=ary.tags)
 
         return with_array_context(
             self._rec_map_container(_thaw, array, (tga.TaggableCLArray,)),
@@ -656,7 +753,7 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
 
         import arraycontext.impl.pyopencl.taggable_cl_array as tga
 
-        def _ft(ary):
+        def _ft(ary: tga.TaggableCLArray | pt.Array) -> tga.TaggableCLArray | pt.Array:
             if isinstance(ary, (pt.DataWrapper, tga.TaggableCLArray)):
                 return ary
             else:
@@ -674,12 +771,6 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
             return ary.tagged(_preprocess_array_tags(tags))
 
         return self._rec_map_container(_tag, array)
-
-    def tag_axis(self, iaxis, tags: ToTagSetConvertible, array):
-        def _tag_axis(ary):
-            return ary.with_tagged_axis(iaxis, tags)
-
-        return self._rec_map_container(_tag_axis, array)
 
     # }}}
 
@@ -704,9 +795,9 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
             elif isinstance(arg, TaggableCLArray):
                 arg = self.thaw(arg)
             else:
-                raise ValueError(f"call_loopy argument '{kw}' expected to be an"
-                                 " instance of 'pytato.Array', 'Number' or"
-                                 f"'TaggableCLArray', got '{type(arg)}'")
+                raise TypeError(f"call_loopy argument '{kw}' expected to be an"
+                                " instance of 'pytato.Array', 'Number' or"
+                                f"'TaggableCLArray', got '{type(arg)}'")
 
             processed_kwargs[kw] = arg
 
@@ -714,16 +805,33 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
 
         return call_loopy(program, processed_kwargs, entrypoint)
 
-    def compile(self, f: Callable[..., Any]) -> Callable[..., Any]:
+    @override
+    def compile(self,
+                f: Callable[P, ArrayOrArithContainerOrScalarT]
+            ) -> Callable[P, ArrayOrArithContainerOrScalarT]:
+        # FIXME Ideally, the ParamSpec P should be bounded by ArrayOrContainerOrScalar,
+        # but this is not currently possible:
+        # https://github.com/python/typing/issues/1027
+
+        # FIXME An aspect of this that's a bit of a lie is that the types
+        # coming out of the outlined function are not guaranteed to be the same
+        # as the ones that the un-outlined function would return. That said,
+        # if f is written only in terms of the array context types (Array, ScalarLike,
+        # containers), this is close enough to being true that I'm willing
+        # to take responsibility. -AK, 2025-06-30
+
         from .compile import LazilyPyOpenCLCompilingFunctionCaller
-        return LazilyPyOpenCLCompilingFunctionCaller(self, f)
+        return cast("Callable[P, ArrayOrArithContainerOrScalarT]",
+            LazilyPyOpenCLCompilingFunctionCaller(self, f))
 
-    def transform_dag(self, dag: pytato.DictOfNamedArrays
-                      ) -> pytato.DictOfNamedArrays:
+    def transform_dag(self, dag: pytato.AbstractResultWithNamedArrays
+                      ) -> pytato.AbstractResultWithNamedArrays:
         import pytato as pt
-        dag = pt.transform.materialize_with_mpms(dag)
-        return dag
+        dag = pt.tag_all_calls_to_be_inlined(dag)
+        dag = pt.inline_calls(dag)
+        return pt.materialize_with_mpms(dag)
 
+    @override
     def einsum(self, spec, *args, arg_names=None, tagged=()):
         import pytato as pt
 
@@ -750,13 +858,13 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
                     f"array type: got '{type(arg).__name__}', but expected one "
                     f"of {self.array_types}")
 
-            if name is not None:  # noqa: SIM102
+            if name is not None:  # ruff:ignore[collapsible-if]
                 # Tagging Placeholders with naming-related tags is pointless:
                 # They already have names. It's also counterproductive, as
                 # multiple placeholders with the same name that are not
                 # also the same object are not allowed, and this would produce
                 # a different Placeholder object of the same name.
-                if (not isinstance(ary, pt.Placeholder)
+                if (not isinstance(ary, pt.Placeholder | pt.NamedArray)
                         and not ary.tags_of_type(NameHint)):
                     ary = ary.tagged(NameHint(name))
 
@@ -766,6 +874,32 @@ class PytatoPyOpenCLArrayContext(_BasePytatoArrayContext):
             preprocess_arg(name, arg)
             for name, arg in zip(arg_names, args, strict=True)
             ]).tagged(_preprocess_array_tags(tagged))
+
+    @override
+    def sparse_matmul(
+            self, x1: SparseMatrix, x2: ArrayOrContainer) -> ArrayOrContainer:
+        import pytato as pt
+
+        if isinstance(x1, CSRMatrix):
+            @memoize_in(x1, "pt_matrix")
+            def _get_pt_matrix() -> pt.CSRMatrix:
+                assert isinstance(x1.elem_values, pt.Array)
+                assert isinstance(x1.elem_col_indices, pt.Array)
+                assert isinstance(x1.row_starts, pt.Array)
+                return pt.make_csr_matrix(
+                    x1.shape, x1.elem_values, x1.elem_col_indices, x1.row_starts,
+                    tags=_preprocess_array_tags(x1.tags), axes=x1.axes)
+
+            pt_matrix: pt.CSRMatrix = _get_pt_matrix()
+
+            def _matmul(ary: ArrayOrScalar) -> ArrayOrScalar:
+                assert isinstance(ary, pt.Array)
+                return pt_matrix @ ary
+
+            return cast("ArrayOrContainer", rec_map_container(_matmul, x2))
+
+        else:
+            raise TypeError(f"unrecognized sparse matrix type '{type(x1).__name__}'")
 
     def clone(self):
         return type(self)(self.queue, self.allocator)
@@ -782,6 +916,8 @@ class PytatoJAXArrayContext(_BasePytatoArrayContext):
     An arraycontext that uses :mod:`pytato` to represent the thawed state of
     the arrays and compiles the expressions using
     :class:`pytato.target.python.JAXPythonTarget`.
+
+    .. automethod:: transform_dag
     """
 
     def __init__(self,
@@ -806,37 +942,13 @@ class PytatoJAXArrayContext(_BasePytatoArrayContext):
         import jax.numpy as jnp
         return (jnp.ndarray, )
 
-    def _rec_map_container(
-            self, func: Callable[[Array], Array], array: ArrayOrContainer,
-            allowed_types: tuple[type, ...] | None = None, *,
-            default_scalar: ScalarLike | None = None,
-            strict: bool = False) -> ArrayOrContainer:
-        if allowed_types is None:
-            allowed_types = self.array_types
-
-        def _wrapper(ary):
-            if isinstance(ary, allowed_types):
-                return func(ary)
-            elif np.isscalar(ary):
-                if default_scalar is None:
-                    return ary
-                else:
-                    return np.array(ary).dtype.type(default_scalar)
-            else:
-                raise TypeError(
-                    f"{type(self).__name__}.{func.__name__[1:]} invoked with "
-                    f"an unsupported array type: got '{type(ary).__name__}', "
-                    f"but expected one of {allowed_types}")
-
-        return rec_map_array_container(_wrapper, array)
-
     # {{{ ArrayContext interface
 
     def from_numpy(self, array):
         import jax
         import pytato as pt
 
-        def _from_numpy(ary):
+        def _from_numpy(ary: np.ndarray[Any, Any]) -> pt.Array:
             return pt.make_data_wrapper(jax.device_put(ary))
 
         return with_array_context(
@@ -853,7 +965,8 @@ class PytatoJAXArrayContext(_BasePytatoArrayContext):
             self._rec_map_container(_to_numpy, self.freeze(array)),
             actx=None)
 
-    def freeze(self, array):
+    @override
+    def freeze(self, array: ArrayOrContainerOrScalarT) -> ArrayOrContainerOrScalarT:
         if np.isscalar(array):
             return array
 
@@ -861,16 +974,17 @@ class PytatoJAXArrayContext(_BasePytatoArrayContext):
         import pytato as pt
 
         from arraycontext.container.traversal import rec_keyed_map_array_container
-        from arraycontext.impl.pytato.compile import _ary_container_key_stringifier
+        from arraycontext.impl.pytato.utils import _ary_container_key_stringifier
 
         array_as_dict: dict[str, jnp.ndarray | pt.Array] = {}
         key_to_frozen_subary: dict[str, jnp.ndarray] = {}
         key_to_pt_arrays: dict[str, pt.Array] = {}
 
-        def _record_leaf_ary_in_dict(key: tuple[Any, ...],
-                                     ary: jnp.ndarray | pt.Array) -> None:
+        def _record_leaf_ary_in_dict(key: tuple[SerializationKey, ...],
+                                     ary: ArrayOrScalar) -> ArrayOrScalar:
             key_str = "_ary" + _ary_container_key_stringifier(key)
-            array_as_dict[key_str] = ary
+            array_as_dict[key_str] = cast("jnp.ndarray", cast("object", ary))
+            return ary
 
         rec_keyed_map_array_container(_record_leaf_ary_in_dict, array)
 
@@ -892,9 +1006,12 @@ class PytatoJAXArrayContext(_BasePytatoArrayContext):
 
         # }}}
 
-        def _to_frozen(key: tuple[Any, ...], ary) -> jnp.ndarray:
+        def _to_frozen(
+                    key: tuple[SerializationKey, ...],
+                    ary: ArrayOrScalar,  # pyright: ignore[reportUnusedParameter]
+                ) -> ArrayOrScalar:
             key_str = "_ary" + _ary_container_key_stringifier(key)
-            return key_to_frozen_subary[key_str]
+            return cast("Array", cast("object", key_to_frozen_subary[key_str]))
 
         if not key_to_pt_arrays:
             # all cl arrays => no need to perform any codegen
@@ -902,7 +1019,9 @@ class PytatoJAXArrayContext(_BasePytatoArrayContext):
                     rec_keyed_map_array_container(_to_frozen, array),
                     actx=None)
 
-        pt_dict_of_named_arrays = pt.make_dict_of_named_arrays(key_to_pt_arrays)
+        pt_dict_of_named_arrays = pt.transform.deduplicate(
+            pt.make_dict_of_named_arrays(key_to_pt_arrays))
+
         transformed_dag = self.transform_dag(pt_dict_of_named_arrays)
         pt_prg = pt.generate_jax(transformed_dag, jit=True)
         out_dict = pt_prg()
@@ -918,59 +1037,83 @@ class PytatoJAXArrayContext(_BasePytatoArrayContext):
             rec_keyed_map_array_container(_to_frozen, array),
             actx=None)
 
-    def thaw(self, array):
+    @override
+    def thaw(self, array: ArrayOrContainerOrScalarT) -> ArrayOrContainerOrScalarT:
         import pytato as pt
 
-        def _thaw(ary):
+        def _thaw(ary: jnp.ndarray) -> pt.Array:
             return pt.make_data_wrapper(ary)
 
         return with_array_context(
             self._rec_map_container(_thaw, array, self._frozen_array_types),
             actx=self)
 
-    def compile(self, f: Callable[..., Any]) -> Callable[..., Any]:
-        from .compile import LazilyJAXCompilingFunctionCaller
-        return LazilyJAXCompilingFunctionCaller(self, f)
+    @override
+    def compile(self,
+                f: Callable[P, ArrayOrArithContainerOrScalarT]
+            ) -> Callable[P, ArrayOrArithContainerOrScalarT]:
+        # FIXME Ideally, the ParamSpec P should be bounded by ArrayOrContainerOrScalar,
+        # but this is not currently possible:
+        # https://github.com/python/typing/issues/1027
 
-    def tag(self, tags: ToTagSetConvertible, array):
-        def _tag(ary):
+        # FIXME An aspect of this that's a bit of a lie is that the types
+        # coming out of the outlined function are not guaranteed to be the same
+        # as the ones that the un-outlined function would return. That said,
+        # if f is written only in terms of the array context types (Array, ScalarLike,
+        # containers), this is close enough to being true that I'm willing
+        # to take responsibility. -AK, 2025-06-30
+
+        from .compile import LazilyJAXCompilingFunctionCaller
+        return cast("Callable[P, ArrayOrArithContainerOrScalarT]",
+            LazilyJAXCompilingFunctionCaller(self, f))
+
+    @override
+    def transform_dag(self, dag: pytato.AbstractResultWithNamedArrays
+                      ) -> pytato.AbstractResultWithNamedArrays:
+        import pytato as pt
+        dag = pt.tag_all_calls_to_be_inlined(dag)
+        return pt.inline_calls(dag)
+
+    @override
+    def tag(self,
+                tags: ToTagSetConvertible,
+                array: ArrayOrContainerOrScalarT,
+            ) -> ArrayOrContainerOrScalarT:
+        def _tag(ary: Array) -> Array:
             import jax.numpy as jnp
             if isinstance(ary, jnp.ndarray):
                 return ary
             else:
-                return ary.tagged(_preprocess_array_tags(tags))
+                return cast("pt.Array", ary).tagged(_preprocess_array_tags(tags))
 
         return self._rec_map_container(_tag, array)
-
-    def tag_axis(self, iaxis, tags: ToTagSetConvertible, array):
-        def _tag_axis(ary):
-            import jax.numpy as jnp
-            if isinstance(ary, jnp.ndarray):
-                return ary
-            else:
-                return ary.with_tagged_axis(iaxis, tags)
-
-        return self._rec_map_container(_tag_axis, array)
 
     # }}}
 
     # {{{ compilation
 
-    def call_loopy(self, program, **kwargs):
+    @override
+    def call_loopy(self,
+                   t_unit: TranslationUnit,
+                   **kwargs: Any) -> Mapping[str, Array]:
         raise NotImplementedError(
             "Calling loopy on JAX arrays is not supported. Maybe rewrite"
             " the loopy kernel as numpy-flavored array operations using"
             " ArrayContext.np.")
 
-    def einsum(self, spec, *args, arg_names=None, tagged=()):
+    @override
+    def einsum(self,
+               spec: str, *args: Array,
+               arg_names: tuple[str | None, ...] | None = None,
+               tagged: ToTagSetConvertible = ()) -> Array:
         import pytato as pt
         if arg_names is None:
             arg_names = (None,) * len(args)
 
-        def preprocess_arg(name, arg):
+        def preprocess_arg(name: str | None, arg: Array):
             import jax.numpy as jnp
             if isinstance(arg, jnp.ndarray):
-                ary = self.thaw(arg)
+                ary = cast("pt.Array", cast("object", self.thaw(arg)))
             elif isinstance(arg, pt.Array):
                 ary = arg
             else:
@@ -979,7 +1122,7 @@ class PytatoJAXArrayContext(_BasePytatoArrayContext):
                     f"array type: got '{type(arg).__name__}', but expected one "
                     f"of {self.array_types}")
 
-            if name is not None:  # noqa: SIM102
+            if name is not None:  # ruff:ignore[collapsible-if]
                 # Tagging Placeholders with naming-related tags is pointless:
                 # They already have names. It's also counterproductive, as
                 # multiple placeholders with the same name that are not
@@ -991,11 +1134,29 @@ class PytatoJAXArrayContext(_BasePytatoArrayContext):
 
             return ary
 
-        return pt.einsum(spec, *[
+        return cast("pt.Array", pt.einsum(spec, *[
             preprocess_arg(name, arg)
             for name, arg in zip(arg_names, args, strict=True)
-            ]).tagged(_preprocess_array_tags(tagged))
+            ]).tagged(_preprocess_array_tags(tagged)))
 
+    @override
+    def make_csr_matrix(
+            self,
+            shape: tuple[int, int],
+            elem_values: Array,
+            elem_col_indices: Array,
+            row_starts: Array,
+            *,
+            tags: ToTagSetConvertible = _EMPTY_TAG_SET,
+            axes: tuple[ToTagSetConvertible, ...] | None = None) -> CSRMatrix:
+        raise NotImplementedError("Sparse matrices aren't yet supported with JAX.")
+
+    @override
+    def sparse_matmul(
+            self, x1: SparseMatrix, x2: ArrayOrContainer) -> ArrayOrContainer:
+        raise NotImplementedError("Sparse matrices aren't yet supported with JAX.")
+
+    @override
     def clone(self):
         return type(self)()
 

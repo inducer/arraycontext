@@ -25,8 +25,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 from functools import partial, reduce
+from typing import TYPE_CHECKING, cast, overload
 
 import numpy as np
+from typing_extensions import override
 
 import jax.numpy as jnp
 
@@ -35,12 +37,25 @@ from arraycontext.container import (
     serialize_container,
 )
 from arraycontext.container.traversal import (
-    rec_map_array_container,
+    rec_map_container,
     rec_map_reduce_array_container,
     rec_multimap_array_container,
 )
-from arraycontext.context import Array, ArrayOrContainer
 from arraycontext.fake_numpy import BaseFakeNumpyLinalgNamespace, BaseFakeNumpyNamespace
+from arraycontext.typing import ArrayOrContainer, is_scalar_like
+
+
+if TYPE_CHECKING:
+    from numpy.typing import DTypeLike
+
+    from pymbolic import Scalar
+
+    from arraycontext.impl.jax import EagerJAXArrayContext
+    from arraycontext.typing import (
+        Array,
+        ArrayOrContainerOrScalar,
+        ArrayOrScalar,
+    )
 
 
 class EagerJAXFakeNumpyLinalgNamespace(BaseFakeNumpyLinalgNamespace):
@@ -52,10 +67,13 @@ class EagerJAXFakeNumpyNamespace(BaseFakeNumpyNamespace):
     """
     A :mod:`numpy` mimic for :class:`~arraycontext.EagerJAXArrayContext`.
     """
+    _array_context: EagerJAXArrayContext
+
+    @override
     def _get_fake_numpy_linalg_namespace(self):
         return EagerJAXFakeNumpyLinalgNamespace(self._array_context)
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str):
         return partial(rec_multimap_array_container, getattr(jnp, name))
 
     # NOTE: the order of these follows the order in numpy docs
@@ -63,48 +81,22 @@ class EagerJAXFakeNumpyNamespace(BaseFakeNumpyNamespace):
 
     # {{{ array creation routines
 
-    def zeros(self, shape, dtype):
-        return jnp.zeros(shape=shape, dtype=dtype)
+    @override
+    def zeros(self, shape: int | tuple[int, ...], dtype: DTypeLike) -> Array:
+        return cast("Array", cast("object", jnp.zeros(shape=shape, dtype=dtype)))
 
-    def empty_like(self, ary):
-        from warnings import warn
-        warn(f"{type(self._array_context).__name__}.np.empty_like is "
-            "deprecated and will stop working in 2023. Prefer actx.np.zeros_like "
-            "instead.",
-            DeprecationWarning, stacklevel=2)
-
-        def _empty_like(array):
-            return self._array_context.empty(array.shape, array.dtype)
-
-        return self._array_context._rec_map_container(_empty_like, ary)
-
-    def zeros_like(self, ary):
-        def _zeros_like(array):
-            return self._array_context.np.zeros(array.shape, array.dtype)
-
-        return self._array_context._rec_map_container(
-            _zeros_like, ary, default_scalar=0)
-
-    def ones_like(self, ary):
-        return self.full_like(ary, 1)
-
-    def full_like(self, ary, fill_value):
-        def _full_like(subary):
-            return jnp.full_like(subary, fill_value)
-
-        return self._array_context._rec_map_container(
-            _full_like, ary, default_scalar=fill_value)
+    @override
+    def _full_like_array(self,
+                ary: Array,
+                fill_value: Scalar
+            ) -> Array:
+        return cast("Array", cast("object", jnp.full_like(ary, fill_value)))
 
     # }}}
 
-    # {{{ array manipulation routies
+    # {{{ array manipulation routines
 
-    def reshape(self, a, newshape, order="C"):
-        return rec_map_array_container(
-            lambda ary: jnp.reshape(ary, newshape, order=order),
-            a)
-
-    def ravel(self, a, order="C"):
+    def ravel(self, a: ArrayOrContainerOrScalar, order="C"):
         """
         .. warning::
 
@@ -117,14 +109,24 @@ class EagerJAXFakeNumpyNamespace(BaseFakeNumpyNamespace):
                  " using order=C.", stacklevel=1)
             order = "C"
 
-        return rec_map_array_container(
-            lambda subary: jnp.ravel(subary, order=order), a)
+        def inner_ravel(ary: ArrayOrScalar) -> ArrayOrScalar:
+            if is_scalar_like(ary):
+                return ary
+            else:
+                assert isinstance(ary, jnp.ndarray)
+                return cast("Array", cast("object", jnp.ravel(ary, order)))
 
-    def transpose(self, a, axes=None):
-        return rec_multimap_array_container(jnp.transpose, a, axes)
+        return rec_map_container(inner_ravel, a)
 
-    def broadcast_to(self, array, shape):
-        return rec_map_array_container(partial(jnp.broadcast_to, shape=shape), array)
+    def broadcast_to(self, array: ArrayOrContainerOrScalar, shape: tuple[int, ...]):
+        def inner_bcast(ary: ArrayOrScalar) -> ArrayOrScalar:
+            if is_scalar_like(ary):
+                return ary
+            else:
+                assert isinstance(ary, jnp.ndarray)
+                return cast("Array", cast("object", jnp.broadcast_to(ary, shape)))
+
+        return rec_map_container(inner_bcast, array)
 
     def concatenate(self, arrays, axis=0):
         return rec_multimap_array_container(jnp.concatenate, arrays, axis)
@@ -138,32 +140,37 @@ class EagerJAXFakeNumpyNamespace(BaseFakeNumpyNamespace):
 
     # {{{ linear algebra
 
-    def vdot(self, x, y, dtype=None):
+    @override
+    def vdot(self, a, b, dtype=None):
         from arraycontext import rec_multimap_reduce_array_container
 
         def _rec_vdot(ary1, ary2):
-            common_dtype = np.result_type(ary1, ary2)
+            common_dtype = jnp.result_type(ary1, ary2)
             if dtype not in (None, common_dtype):
                 raise NotImplementedError(
                     f"{type(self).__name__} cannot take dtype in vdot.")
 
             return jnp.vdot(ary1, ary2)
 
-        return rec_multimap_reduce_array_container(sum, _rec_vdot, x, y)
+        return rec_multimap_reduce_array_container(sum, _rec_vdot, a, b)
 
     # }}}
 
     # {{{ logic functions
 
-    def all(self, a):
+    def all(self, a, /):
         return rec_map_reduce_array_container(
             partial(reduce, jnp.logical_and), jnp.all, a)
 
-    def any(self, a):
+    def any(self, a, /):
         return rec_map_reduce_array_container(
             partial(reduce, jnp.logical_or), jnp.any, a)
 
-    def array_equal(self, a: ArrayOrContainer, b: ArrayOrContainer) -> Array:
+    @override
+    def array_equal(self,
+                a: ArrayOrContainerOrScalar,
+                b: ArrayOrContainerOrScalar
+            ) -> Array:
         actx = self._array_context
 
         # NOTE: not all backends support `bool` properly, so use `int8` instead
@@ -199,23 +206,71 @@ class EagerJAXFakeNumpyNamespace(BaseFakeNumpyNamespace):
 
     # {{{ mathematical functions
 
-    def sum(self, a, axis=None, dtype=None):
+    @overload
+    def sum(self,
+                a: ArrayOrContainer,
+                axis: int | tuple[int, ...] | None = None,
+                dtype: DTypeLike | None = None,
+            ) -> Array: ...
+    @overload
+    def sum(self,
+                a: Scalar,
+                axis: int | tuple[int, ...] | None = None,
+                dtype: DTypeLike | None = None,
+            ) -> Scalar: ...
+
+    @override
+    def sum(self,
+                a: ArrayOrContainerOrScalar,
+                axis: int | tuple[int, ...] | None = None,
+                dtype: DTypeLike | None = None,
+            ) -> ArrayOrScalar:
         return rec_map_reduce_array_container(
             sum,
             partial(jnp.sum, axis=axis, dtype=dtype),
             a)
 
-    def amin(self, a, axis=None):
+    @overload
+    def min(self,
+                a: ArrayOrContainer,
+                axis: int | tuple[int, ...] | None = None,
+            ) -> Array: ...
+    @overload
+    def min(self,
+                a: Scalar,
+                axis: int | tuple[int, ...] | None = None,
+            ) -> Scalar: ...
+
+    @override
+    def min(self,
+                a: ArrayOrContainerOrScalar,
+                axis: int | tuple[int, ...] | None = None,
+            ) -> ArrayOrScalar:
         return rec_map_reduce_array_container(
                 partial(reduce, jnp.minimum), partial(jnp.amin, axis=axis), a)
 
-    min = amin
+    amin = min  # pyright: ignore[reportAssignmentType, reportDeprecated]
 
-    def amax(self, a, axis=None):
+    @overload
+    def max(self,
+                a: ArrayOrContainer,
+                axis: int | tuple[int, ...] | None = None,
+            ) -> Array: ...
+    @overload
+    def max(self,
+                a: Scalar,
+                axis: int | tuple[int, ...] | None = None,
+            ) -> Scalar: ...
+
+    @override
+    def max(self,
+                a: ArrayOrContainerOrScalar,
+                axis: int | tuple[int, ...] | None = None,
+            ) -> ArrayOrScalar:
         return rec_map_reduce_array_container(
                 partial(reduce, jnp.maximum), partial(jnp.amax, axis=axis), a)
 
-    max = amax
+    amax = max  # pyright: ignore[reportDeprecated, reportAssignmentType]
 
     # }}}
 

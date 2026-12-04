@@ -33,27 +33,49 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 
-from typing import Any, overload
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import numpy as np
+from typing_extensions import override
 
 import loopy as lp
-from pytools.tag import ToTagSetConvertible
 
-from arraycontext.container.traversal import rec_map_array_container, with_array_context
+from arraycontext.container.traversal import (
+    rec_map_array_container as rec_map_array_container,
+    rec_map_container,
+    with_array_context,
+)
 from arraycontext.context import (
-    Array,
     ArrayContext,
+    CSRMatrix,
+    SparseMatrix,
+    UntransformedCodeWarning,
+)
+from arraycontext.typing import (
+    Array,
+    ArrayOrContainer,
     ArrayOrContainerOrScalar,
     ArrayOrContainerOrScalarT,
+    ArrayOrScalar,
     ContainerOrScalarT,
     NumpyOrContainerOrScalar,
-    UntransformedCodeWarning,
+    is_scalar_like,
 )
 
 
+if TYPE_CHECKING:
+    from pymbolic import Scalar
+    from pytools.tag import Tag, ToTagSetConvertible
+
+    from arraycontext.typing import ArrayContainerT
+
+
+_EMPTY_TAG_SET: frozenset[Tag] = frozenset()
+
+
 class NumpyNonObjectArrayMetaclass(type):
-    def __instancecheck__(cls, instance: Any) -> bool:
+    @override
+    def __instancecheck__(cls, instance: object) -> bool:
         return isinstance(instance, np.ndarray) and instance.dtype != object
 
 
@@ -82,6 +104,7 @@ class NumpyArrayContext(ArrayContext):
 
     # {{{ ArrayContext interface
 
+    @override
     def clone(self):
         return type(self)()
 
@@ -90,12 +113,19 @@ class NumpyArrayContext(ArrayContext):
         ...
 
     @overload
-    def from_numpy(self, array: ContainerOrScalarT) -> ContainerOrScalarT:
+    def from_numpy(self, array: Scalar) -> Array:
         ...
 
+    @overload
+    def from_numpy(self, array: ArrayContainerT) -> ArrayContainerT:
+        ...
+
+    @override
     def from_numpy(self,
                    array: NumpyOrContainerOrScalar
                    ) -> ArrayOrContainerOrScalar:
+        if isinstance(array, np.ndarray) or is_scalar_like(array):
+            return cast("Array", cast("object", np.array(array)))
         return array
 
     @overload
@@ -106,11 +136,13 @@ class NumpyArrayContext(ArrayContext):
     def to_numpy(self, array: ContainerOrScalarT) -> ContainerOrScalarT:
         ...
 
+    @override
     def to_numpy(self,
                  array: ArrayOrContainerOrScalar
                  ) -> NumpyOrContainerOrScalar:
-        return array
+        return cast("NumpyOrContainerOrScalar", array)
 
+    @override
     def call_loopy(
                 self,
                 t_unit: lp.TranslationUnit, **kwargs: Any
@@ -126,17 +158,19 @@ class NumpyArrayContext(ArrayContext):
 
         return result
 
-    def freeze(self, array):
+    @override
+    def freeze(self, array: ArrayOrContainerOrScalarT) -> ArrayOrContainerOrScalarT:
         def _freeze(ary):
             return ary
 
-        return with_array_context(rec_map_array_container(_freeze, array), actx=None)
+        return with_array_context(rec_map_container(_freeze, array), actx=None)
 
-    def thaw(self, array):
+    @override
+    def thaw(self, array: ArrayOrContainerOrScalarT) -> ArrayOrContainerOrScalarT:
         def _thaw(ary):
             return ary
 
-        return with_array_context(rec_map_array_container(_thaw, array), actx=self)
+        return with_array_context(rec_map_container(_thaw, array), actx=self)
 
     # }}}
 
@@ -170,7 +204,36 @@ class NumpyArrayContext(ArrayContext):
         return array
 
     def einsum(self, spec, *args, arg_names=None, tagged=()):
-        return np.einsum(spec, *args)
+        return np.einsum(spec, *args, optimize="optimal")
+
+    @override
+    def sparse_matmul(
+            self, x1: SparseMatrix, x2: ArrayOrContainer) -> ArrayOrContainer:
+        if isinstance(x1, CSRMatrix):
+            assert isinstance(x1.elem_values, np.ndarray)
+            assert isinstance(x1.elem_col_indices, np.ndarray)
+            assert isinstance(x1.row_starts, np.ndarray)
+
+            try:
+                from scipy.sparse import csr_matrix
+            except ImportError as exc:
+                raise ImportError(
+                    "sparse_matmul requires SciPy, which is not installed. "
+                    "Install the 'arraycontext[sparse]' extra to enable sparse "
+                    "matrix support.") from exc
+
+            np_matrix = csr_matrix(
+                (x1.elem_values, x1.elem_col_indices, x1.row_starts),
+                shape=x1.shape)
+
+            def _matmul(ary: ArrayOrScalar) -> ArrayOrScalar:
+                assert isinstance(ary, np.ndarray)
+                return cast("ArrayOrScalar", cast("object", np_matrix @ ary))
+
+            return cast("ArrayOrContainer", rec_map_container(_matmul, x2))
+
+        else:
+            raise TypeError(f"unrecognized sparse matrix type '{type(x1).__name__}'")
 
     @property
     def permits_inplace_modification(self):

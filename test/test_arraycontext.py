@@ -24,21 +24,26 @@ THE SOFTWARE.
 """
 
 import logging
+import math
 from dataclasses import dataclass
 from functools import partial
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
 
-from pytools.obj_array import make_obj_array
+from pytools import ndindex, obj_array
 from pytools.tag import Tag
 
 from arraycontext import (
+    ArrayContextFactory,
+    ArrayOrScalar,
     BcastUntilActxArray,
     CupyArrayContext,
     EagerJAXArrayContext,
     NumpyArrayContext,
     PyOpenCLArrayContext,
+    PytatoJAXArrayContext,
     PytatoPyOpenCLArrayContext,
     dataclass_array_container,
     pytest_generate_tests_for_array_contexts,
@@ -46,6 +51,7 @@ from arraycontext import (
     tag_axes,
     with_container_arithmetic,
 )
+from arraycontext.container.traversal import rec_map_container
 from arraycontext.pytest import (
     _PytestCupyArrayContextFactory,
     _PytestEagerJaxArrayContextFactory,
@@ -55,6 +61,12 @@ from arraycontext.pytest import (
     _PytestPytatoPyOpenCLArrayContextFactory,
 )
 from testlib import DOFArray, MyContainer, MyContainerDOFBcast, Velocity2D
+
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
+
+    from pytools.obj_array import ObjectArray1D
 
 
 logger = logging.getLogger(__name__)
@@ -127,24 +139,22 @@ def _get_test_containers(actx, ambient_dim=2, shapes=50_000):
     x = DOFArray(actx, tuple(actx.from_numpy(randn(shape, np.float64))
         for shape in shapes))
 
-    # pylint: disable=unexpected-keyword-arg, no-value-for-parameter
     dataclass_of_dofs = MyContainer(
             name="container",
             mass=x,
-            momentum=make_obj_array([x] * ambient_dim),
+            momentum=obj_array.new_1d([x] * ambient_dim),
             enthalpy=x)
 
-    # pylint: disable=unexpected-keyword-arg, no-value-for-parameter
     bcast_dataclass_of_dofs = MyContainerDOFBcast(
             name="container",
             mass=x,
-            momentum=make_obj_array([x] * ambient_dim),
+            momentum=obj_array.new_1d([x] * ambient_dim),
             enthalpy=x)
 
     ary_dof = x
-    ary_of_dofs = make_obj_array([x] * ambient_dim)
+    ary_of_dofs = obj_array.new_1d([x] * ambient_dim)
     mat_of_dofs = np.empty((ambient_dim, ambient_dim), dtype=object)
-    for i in np.ndindex(mat_of_dofs.shape):
+    for i in ndindex(mat_of_dofs.shape):
         mat_of_dofs[i] = x
 
     return (ary_dof, ary_of_dofs, mat_of_dofs, dataclass_of_dofs,
@@ -208,7 +218,7 @@ def assert_close_to_numpy_in_containers(actx, op, args):
     # {{{ test object arrays of DOFArrays
 
     obj_array_args = [
-            make_obj_array([arg]) if isinstance(arg, DOFArray) else arg
+            obj_array.new_1d([arg]) if isinstance(arg, DOFArray) else arg
             for arg in dofarray_args]
 
     obj_array_result = op(actx.np, *obj_array_args)
@@ -251,7 +261,11 @@ def assert_close_to_numpy_in_containers(actx, op, args):
             ("sum", 1, np.complex64),
             ("isnan", 1, np.float64),
             ])
-def test_array_context_np_workalike(actx_factory, sym_name, n_args, dtype):
+def test_array_context_np_workalike(
+            actx_factory: ArrayContextFactory,
+            sym_name,
+            n_args,
+            dtype):
     actx = actx_factory()
     if not hasattr(actx.np, sym_name):
         pytest.skip(f"'{sym_name}' not implemented on '{type(actx).__name__}'")
@@ -284,7 +298,11 @@ def test_array_context_np_workalike(actx_factory, sym_name, n_args, dtype):
             ("ones_like", 1, np.float64),
             ("ones_like", 1, np.complex128),
             ])
-def test_array_context_np_like(actx_factory, sym_name, n_args, dtype):
+def test_array_context_np_like(
+            actx_factory: ArrayContextFactory,
+            sym_name,
+            n_args,
+            dtype):
     actx = actx_factory()
 
     ndofs = 512
@@ -298,12 +316,12 @@ def test_array_context_np_like(actx_factory, sym_name, n_args, dtype):
 
         if sym_name == "zeros_like":
             if np.isscalar(result):
-                assert result == 0.0
+                assert result == 0.0  # ruff:ignore[float-equality-comparison]
             else:
                 assert actx.to_numpy(actx.np.all(actx.np.equal(result, 0.0)))
         elif sym_name == "ones_like":
             if np.isscalar(result):
-                assert result == 1.0
+                assert result == 1.0  # ruff:ignore[float-equality-comparison]
             else:
                 assert actx.to_numpy(actx.np.all(actx.np.equal(result, 1.0)))
         else:
@@ -314,7 +332,7 @@ def test_array_context_np_like(actx_factory, sym_name, n_args, dtype):
 
 # {{{ array manipulations
 
-def test_actx_stack(actx_factory):
+def test_actx_stack(actx_factory: ArrayContextFactory):
     rng = np.random.default_rng()
 
     actx = actx_factory()
@@ -326,7 +344,7 @@ def test_actx_stack(actx_factory):
             actx, lambda _np, *_args: _np.stack(_args), args)
 
 
-def test_actx_concatenate(actx_factory):
+def test_actx_concatenate(actx_factory: ArrayContextFactory):
     rng = np.random.default_rng()
     actx = actx_factory()
 
@@ -337,7 +355,7 @@ def test_actx_concatenate(actx_factory):
             actx, lambda _np, *_args: _np.concatenate(_args), args)
 
 
-def test_actx_reshape(actx_factory):
+def test_actx_reshape(actx_factory: ArrayContextFactory):
     rng = np.random.default_rng()
     actx = actx_factory()
 
@@ -347,7 +365,7 @@ def test_actx_reshape(actx_factory):
                 (rng.normal(size=(2, 3)), new_shape))
 
 
-def test_actx_ravel(actx_factory):
+def test_actx_ravel(actx_factory: ArrayContextFactory):
     from numpy.random import default_rng
     actx = actx_factory()
     rng = default_rng()
@@ -362,7 +380,7 @@ def test_actx_ravel(actx_factory):
 
 # {{{ arithmetic same as numpy
 
-def test_dof_array_arithmetic_same_as_numpy(actx_factory):
+def test_dof_array_arithmetic_same_as_numpy(actx_factory: ArrayContextFactory):
     rng = np.random.default_rng()
     actx = actx_factory()
 
@@ -500,7 +518,7 @@ def test_dof_array_arithmetic_same_as_numpy(actx_factory):
                     get_imag,
                     ]:
                 obj_array_args = [
-                        make_obj_array([arg]) if isinstance(arg, DOFArray) else arg
+                        obj_array.new_1d([arg]) if isinstance(arg, DOFArray) else arg
                         for arg in actx_args]
 
                 obj_array_result = actx.to_numpy(
@@ -516,7 +534,7 @@ def test_dof_array_arithmetic_same_as_numpy(actx_factory):
 # {{{ reductions same as numpy
 
 @pytest.mark.parametrize("op", ["sum", "min", "max"])
-def test_reductions_same_as_numpy(actx_factory, op):
+def test_reductions_same_as_numpy(actx_factory: ArrayContextFactory, op):
     rng = np.random.default_rng()
     actx = actx_factory()
 
@@ -531,7 +549,7 @@ def test_reductions_same_as_numpy(actx_factory, op):
 
 
 @pytest.mark.parametrize("sym_name", ["any", "all"])
-def test_any_all_same_as_numpy(actx_factory, sym_name):
+def test_any_all_same_as_numpy(actx_factory: ArrayContextFactory, sym_name):
     actx = actx_factory()
     if not hasattr(actx.np, sym_name):
         pytest.skip(f"'{sym_name}' not implemented on '{type(actx).__name__}'")
@@ -548,7 +566,7 @@ def test_any_all_same_as_numpy(actx_factory, sym_name):
                 lambda _np, *_args: getattr(_np, sym_name)(*_args), [1 - ary_all])
 
 
-def test_array_equal(actx_factory):
+def test_array_equal(actx_factory: ArrayContextFactory):
     actx = actx_factory()
 
     sym_name = "array_equal"
@@ -593,7 +611,9 @@ def test_array_equal(actx_factory):
     "ij->ji",
     "ii->i",
 ])
-def test_array_context_einsum_array_manipulation(actx_factory, spec):
+def test_array_context_einsum_array_manipulation(
+            actx_factory: ArrayContextFactory,
+            spec):
     actx = actx_factory()
     rng = np.random.default_rng()
 
@@ -608,7 +628,9 @@ def test_array_context_einsum_array_manipulation(actx_factory, spec):
     "ij,ji->ij",
     "ij,kj->ik",
 ])
-def test_array_context_einsum_array_matmatprods(actx_factory, spec):
+def test_array_context_einsum_array_matmatprods(
+            actx_factory: ArrayContextFactory,
+            spec):
     actx = actx_factory()
     rng = np.random.default_rng()
 
@@ -622,7 +644,7 @@ def test_array_context_einsum_array_matmatprods(actx_factory, spec):
 @pytest.mark.parametrize("spec", [
     "im,mj,k->ijk"
 ])
-def test_array_context_einsum_array_tripleprod(actx_factory, spec):
+def test_array_context_einsum_array_tripleprod(actx_factory: ArrayContextFactory, spec):
     actx = actx_factory()
     rng = np.random.default_rng()
 
@@ -639,10 +661,78 @@ def test_array_context_einsum_array_tripleprod(actx_factory, spec):
 # }}}
 
 
+def test_array_context_csr_matmul(actx_factory: ArrayContextFactory):
+    actx = actx_factory()
+
+    if isinstance(actx, (EagerJAXArrayContext, PytatoJAXArrayContext)):
+        pytest.skip(f"not implemented for '{type(actx).__name__}'")
+
+    if isinstance(actx, NumpyArrayContext):
+        pytest.importorskip("scipy")
+
+    n = 100
+
+    x = actx.from_numpy(np.arange(n, dtype=np.float64))
+    ary_of_x = obj_array.new_1d([x] * 3)
+    dc_of_x = MyContainer(
+        name="container",
+        mass=x,
+        momentum=obj_array.new_1d([x] * 3),
+        enthalpy=x)
+
+    elem_values = actx.np.zeros((n//2,), dtype=np.float64) + 1.
+    elem_col_indices = actx.from_numpy(2*np.arange(n//2, dtype=np.int32))
+    row_starts = actx.from_numpy(np.arange(n//2 + 1, dtype=np.int32))
+
+    mat = actx.make_csr_matrix(
+        shape=(n//2, n),
+        elem_values=elem_values,
+        elem_col_indices=elem_col_indices,
+        row_starts=row_starts)
+
+    expected_mat_x = actx.from_numpy(2 * np.arange(n//2, dtype=np.float64))
+
+    def _check_allclose(
+            arg1: ArrayOrScalar, arg2: ArrayOrScalar, atol: float = 1.0e-14):
+        from arraycontext import NotAnArrayContainerError
+        try:
+            arg1_iterable = serialize_container(arg1)
+            arg2_iterable = serialize_container(arg2)
+        except NotAnArrayContainerError:
+            assert np.linalg.norm(actx.to_numpy(arg1 - arg2)) < atol
+        else:
+            arg1_subarrays = [
+                subarray for _, subarray in arg1_iterable]
+            arg2_subarrays = [
+                subarray for _, subarray in arg2_iterable]
+            for subarray1, subarray2 in zip(arg1_subarrays, arg2_subarrays,
+                                            strict=True):
+                _check_allclose(subarray1, subarray2)
+
+    # single array
+    res = mat @ x
+    expected_res = expected_mat_x
+    _check_allclose(res, expected_res)
+
+    # array of arrays
+    res = mat @ ary_of_x
+    expected_res = obj_array.new_1d([expected_mat_x] * 3)
+    _check_allclose(res, expected_res)
+
+    # container of arrays
+    res = mat @ dc_of_x
+    expected_res = MyContainer(
+        name="container",
+        mass=expected_mat_x,
+        momentum=obj_array.new_1d([expected_mat_x] * 3),
+        enthalpy=expected_mat_x)
+    _check_allclose(res, expected_res)
+
+
 # {{{ array container classes for test
 
 
-def test_container_map_on_device_scalar(actx_factory):
+def test_container_map_on_device_scalar(actx_factory: ArrayContextFactory):
     actx = actx_factory()
 
     expected_sizes = [1, 2, 4, 4, 4]
@@ -668,7 +758,7 @@ def test_container_map_on_device_scalar(actx_factory):
         assert result == size
 
 
-def test_container_map(actx_factory):
+def test_container_map(actx_factory: ArrayContextFactory):
     actx = actx_factory()
     ary_dof, ary_of_dofs, mat_of_dofs, dc_of_dofs, _bcast_dc_of_dofs = \
             _get_test_containers(actx)
@@ -695,7 +785,7 @@ def test_container_map(actx_factory):
         return x + 1
 
     from arraycontext import rec_map_array_container
-    result = rec_map_array_container(func, 1)
+    result = rec_map_container(func, 1)
     assert result == 2
 
     for ary in [ary_dof, ary_of_dofs, mat_of_dofs, dc_of_dofs]:
@@ -722,7 +812,7 @@ def test_container_map(actx_factory):
     # }}}
 
 
-def test_container_multimap(actx_factory):
+def test_container_multimap(actx_factory: ArrayContextFactory):
     actx = actx_factory()
     ary_dof, ary_of_dofs, mat_of_dofs, dc_of_dofs, _bcast_dc_of_dofs = \
             _get_test_containers(actx)
@@ -783,13 +873,13 @@ def test_container_multimap(actx_factory):
     for ary in [ary_dof, ary_of_dofs, mat_of_dofs, dc_of_dofs]:
         check_leaf(2, ary, 2, ary)
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(TypeError):
         rec_multimap_array_container(func_multiple_scalar, 2, ary_dof, 2, dc_of_dofs)
 
     # }}}
 
 
-def test_container_arithmetic(actx_factory):
+def test_container_arithmetic(actx_factory: ArrayContextFactory):
     actx = actx_factory()
     ary_dof, ary_of_dofs, mat_of_dofs, dc_of_dofs, bcast_dc_of_dofs = \
             _get_test_containers(actx)
@@ -805,7 +895,7 @@ def test_container_arithmetic(actx_factory):
                 partial(_check_allclose, lambda x: 3 * x),
                 ary, 2 * ary + ary)
         rec_multimap_array_container(
-                partial(_check_allclose, lambda x: actx.np.sin(x)),
+                partial(_check_allclose, actx.np.sin),
                 ary, actx.np.sin(ary))
 
     with pytest.raises(TypeError):
@@ -843,7 +933,7 @@ def test_container_arithmetic(actx_factory):
     # }}}
 
 
-def test_container_freeze_thaw(actx_factory):
+def test_container_freeze_thaw(actx_factory: ArrayContextFactory):
     actx = actx_factory()
     ary_dof, ary_of_dofs, mat_of_dofs, dc_of_dofs, _bcast_dc_of_dofs = \
             _get_test_containers(actx)
@@ -888,12 +978,11 @@ def test_container_freeze_thaw(actx_factory):
 
 
 @pytest.mark.parametrize("ord", [2, np.inf])
-def test_container_norm(actx_factory, ord):
+def test_container_norm(actx_factory: ArrayContextFactory, ord):
     actx = actx_factory()
 
-    from pytools.obj_array import make_obj_array
-    c = MyContainer(name="hey", mass=1, momentum=make_obj_array([2, 3]), enthalpy=5)
-    n1 = actx.np.linalg.norm(make_obj_array([c, c]), ord)
+    c = MyContainer(name="hey", mass=1, momentum=obj_array.new_1d([2, 3]), enthalpy=5)
+    n1 = actx.np.linalg.norm(obj_array.new_1d([c, c]), ord)
     n2 = np.linalg.norm([1, 2, 3, 5]*2, ord)
 
     assert abs(n1 - n2) < 1e-12
@@ -910,7 +999,7 @@ def test_container_norm(actx_factory, ord):
     [(127, 67), (18, 0)],       # tests 0-sized arrays
     [(64, 7), (154, 12)]
     ])
-def test_flatten_array_container(actx_factory, shapes):
+def test_flatten_array_container(actx_factory: ArrayContextFactory, shapes):
     actx = actx_factory()
 
     from arraycontext import flatten, unflatten
@@ -965,7 +1054,7 @@ def _checked_flatten(ary, actx, leaf_class=None):
     return result
 
 
-def test_flatten_array_container_failure(actx_factory):
+def test_flatten_array_container_failure(actx_factory: ArrayContextFactory):
     actx = actx_factory()
 
     from arraycontext import unflatten
@@ -986,7 +1075,7 @@ def test_flatten_array_container_failure(actx_factory):
         unflatten(ary, flat_ary[:-1], actx)
 
 
-def test_flatten_with_leaf_class(actx_factory):
+def test_flatten_with_leaf_class(actx_factory: ArrayContextFactory):
     actx = actx_factory()
 
     arys = _get_test_containers(actx, shapes=512)
@@ -1013,7 +1102,7 @@ def test_flatten_with_leaf_class(actx_factory):
 
 # {{{ test from_numpy and to_numpy
 
-def test_numpy_conversion(actx_factory):
+def test_numpy_conversion(actx_factory: ArrayContextFactory):
     actx = actx_factory()
     rng = np.random.default_rng()
 
@@ -1021,14 +1110,15 @@ def test_numpy_conversion(actx_factory):
     ac = MyContainer(
             name="test_numpy_conversion",
             mass=rng.uniform(size=(nelements, nelements)),
-            momentum=make_obj_array([rng.uniform(size=nelements) for _ in range(3)]),
+            momentum=obj_array.new_1d([rng.uniform(size=nelements) for _ in range(3)]),
             enthalpy=np.array(rng.uniform()),
             )
 
     ac_actx = actx.from_numpy(ac)
     ac_roundtrip = actx.to_numpy(ac_actx)
 
-    assert np.allclose(ac.mass, ac_roundtrip.mass)
+    assert np.allclose(cast("NDArray[np.floating]", ac.mass),
+                       cast("NDArray[np.floating]", ac_roundtrip.mass))
     assert np.allclose(ac.momentum[0], ac_roundtrip.momentum[0])
 
     if not isinstance(actx, NumpyArrayContext | CupyArrayContext):
@@ -1049,7 +1139,7 @@ def test_numpy_conversion(actx_factory):
 # {{{ test actx.np.linalg.norm
 
 @pytest.mark.parametrize("norm_ord", [2, np.inf])
-def test_norm_complex(actx_factory, norm_ord):
+def test_norm_complex(actx_factory: ArrayContextFactory, norm_ord):
     actx = actx_factory()
     a = randn(2000, np.complex128)
 
@@ -1062,7 +1152,7 @@ def test_norm_complex(actx_factory, norm_ord):
 
 
 @pytest.mark.parametrize("ndim", [1, 2, 3, 4, 5])
-def test_norm_ord_none(actx_factory, ndim):
+def test_norm_ord_none(actx_factory: ArrayContextFactory, ndim):
     actx = actx_factory()
 
     from numpy.random import default_rng
@@ -1083,14 +1173,13 @@ def test_norm_ord_none(actx_factory, ndim):
 # {{{ test_actx_compile helpers
 
 def scale_and_orthogonalize(alpha, vel):
-    from arraycontext import rec_map_array_container
     actx = vel.array_context
-    scaled_vel = rec_map_array_container(lambda x: alpha * x,
+    scaled_vel = rec_map_container(lambda x: alpha * x,
                                          vel)
     return Velocity2D(-scaled_vel.v, scaled_vel.u, actx)
 
 
-def test_actx_compile(actx_factory):
+def test_actx_compile(actx_factory: ArrayContextFactory):
     actx = actx_factory()
     rng = np.random.default_rng()
 
@@ -1101,14 +1190,14 @@ def test_actx_compile(actx_factory):
 
     vel = actx.from_numpy(Velocity2D(v_x, v_y, actx))
 
-    scaled_speed = compiled_rhs(np.float64(3.14), vel)
+    scaled_speed = compiled_rhs(np.float64(math.pi), vel)
 
     result = actx.to_numpy(scaled_speed)
-    np.testing.assert_allclose(result.u, -3.14*v_y)
-    np.testing.assert_allclose(result.v, 3.14*v_x)
+    np.testing.assert_allclose(result.u, -math.pi*v_y)
+    np.testing.assert_allclose(result.v, math.pi*v_x)
 
 
-def test_actx_compile_python_scalar(actx_factory):
+def test_actx_compile_python_scalar(actx_factory: ArrayContextFactory):
     actx = actx_factory()
     rng = np.random.default_rng()
 
@@ -1119,14 +1208,14 @@ def test_actx_compile_python_scalar(actx_factory):
 
     vel = actx.from_numpy(Velocity2D(v_x, v_y, actx))
 
-    scaled_speed = compiled_rhs(3.14, vel)
+    scaled_speed = compiled_rhs(math.pi, vel)
 
     result = actx.to_numpy(scaled_speed)
-    np.testing.assert_allclose(result.u, -3.14*v_y)
-    np.testing.assert_allclose(result.v, 3.14*v_x)
+    np.testing.assert_allclose(result.u, -math.pi*v_y)
+    np.testing.assert_allclose(result.v, math.pi*v_x)
 
 
-def test_actx_compile_kwargs(actx_factory):
+def test_actx_compile_kwargs(actx_factory: ArrayContextFactory):
     actx = actx_factory()
     rng = np.random.default_rng()
 
@@ -1137,14 +1226,14 @@ def test_actx_compile_kwargs(actx_factory):
 
     vel = actx.from_numpy(Velocity2D(v_x, v_y, actx))
 
-    scaled_speed = compiled_rhs(3.14, vel=vel)
+    scaled_speed = compiled_rhs(math.pi, vel=vel)
 
     result = actx.to_numpy(scaled_speed)
-    np.testing.assert_allclose(result.u, -3.14*v_y)
-    np.testing.assert_allclose(result.v, 3.14*v_x)
+    np.testing.assert_allclose(result.u, -math.pi*v_y)
+    np.testing.assert_allclose(result.v, math.pi*v_x)
 
 
-def test_actx_compile_with_tuple_output_keys(actx_factory):
+def test_actx_compile_with_tuple_output_keys(actx_factory: ArrayContextFactory):
     # arraycontext.git<=3c9aee68 would fail due to a bug in output
     # key stringification logic.
     actx = actx_factory()
@@ -1162,18 +1251,60 @@ def test_actx_compile_with_tuple_output_keys(actx_factory):
 
     vel = actx.from_numpy(Velocity2D(v_x, v_y, actx))
 
-    scaled_speed = compiled_rhs(3.14, vel=vel)
+    scaled_speed = compiled_rhs(math.pi, vel=vel)
 
     result = actx.to_numpy(scaled_speed)[0, 0]
-    np.testing.assert_allclose(result.u, -3.14*v_y)
-    np.testing.assert_allclose(result.v, 3.14*v_x)
+    np.testing.assert_allclose(result.u, -math.pi*v_y)
+    np.testing.assert_allclose(result.v, math.pi*v_x)
+
+
+def test_actx_compile_with_outlined_function(actx_factory: ArrayContextFactory):
+    actx = actx_factory()
+    rng = np.random.default_rng()
+
+    @actx.outline
+    def outlined_scale_and_orthogonalize(alpha: float, vel: Velocity2D) -> Velocity2D:
+        return scale_and_orthogonalize(alpha, vel)
+
+    def multi_scale_and_orthogonalize(
+                alpha: float,
+                vel1: Velocity2D,
+                vel2: Velocity2D
+            ) -> ObjectArray1D[Velocity2D]:
+        return obj_array.new_1d([
+            outlined_scale_and_orthogonalize(alpha, vel1),
+            outlined_scale_and_orthogonalize(alpha, vel2)])
+
+    compiled_rhs = actx.compile(multi_scale_and_orthogonalize)
+
+    v1_x = rng.uniform(size=10)
+    v1_y = rng.uniform(size=10)
+    v2_x = rng.uniform(size=10)
+    v2_y = rng.uniform(size=10)
+
+    v1_x_actx = actx.from_numpy(v1_x)
+    v1_y_actx = actx.from_numpy(v1_y)
+    v2_x_actx = actx.from_numpy(v2_x)
+    v2_y_actx = actx.from_numpy(v2_y)
+
+    vel1 = Velocity2D(v1_x_actx, v1_y_actx, actx)
+    vel2 = Velocity2D(v2_x_actx, v2_y_actx, actx)
+
+    scaled_speed1, scaled_speed2 = compiled_rhs(np.float64(math.pi), vel1, vel2)
+
+    result1 = actx.to_numpy(scaled_speed1)
+    result2 = actx.to_numpy(scaled_speed2)
+    np.testing.assert_allclose(result1.u, -math.pi*v1_y)
+    np.testing.assert_allclose(result1.v, math.pi*v1_x)
+    np.testing.assert_allclose(result2.u, -math.pi*v2_y)
+    np.testing.assert_allclose(result2.v, math.pi*v2_x)
 
 # }}}
 
 
 # {{{ test_container_equality
 
-def test_container_equality(actx_factory):
+def test_container_equality(actx_factory: ArrayContextFactory):
     actx = actx_factory()
 
     ary_dof, _, _, _dc_of_dofs, bcast_dc_of_dofs = \
@@ -1183,6 +1314,7 @@ def test_container_equality(actx_factory):
 
     # MyContainer sets eq_comparison to False, so equality comparison should
     # not succeed.
+    # (formerly) type-ignored because pyright is right and I'm sorry.
     dc = MyContainer(name="yoink", mass=ary_dof, momentum=None, enthalpy=None)
     dc2 = MyContainer(name="yoink", mass=ary_dof, momentum=None, enthalpy=None)
     assert dc != dc2
@@ -1195,7 +1327,7 @@ def test_container_equality(actx_factory):
 
 # {{{ test_leaf_array_type_broadcasting
 
-def test_no_leaf_array_type_broadcasting(actx_factory):
+def test_no_leaf_array_type_broadcasting(actx_factory: ArrayContextFactory):
     from testlib import Foo
     # test lack of support for https://github.com/inducer/arraycontext/issues/49
     actx = actx_factory()
@@ -1231,7 +1363,7 @@ def test_no_leaf_array_type_broadcasting(actx_factory):
     mc = MyContainer(
          name="hi",
          mass=dof_ary,
-         momentum=make_obj_array([dof_ary, dof_ary]),
+         momentum=obj_array.new_1d([dof_ary, dof_ary]),
          enthalpy=dof_ary)
 
     with pytest.raises(TypeError):
@@ -1286,7 +1418,7 @@ def test_no_leaf_array_type_broadcasting(actx_factory):
 
 # {{{ test outer product
 
-def test_outer(actx_factory):
+def test_outer(actx_factory: ArrayContextFactory):
     actx = actx_factory()
 
     a_dof, a_ary_of_dofs, _, _, a_bcast_dc_of_dofs = _get_test_containers(actx)
@@ -1329,7 +1461,7 @@ def test_outer(actx_factory):
     # Vector and array container
     assert equal(
         outer(a_ary_of_dofs, b_bcast_dc_of_dofs),
-        make_obj_array([a_i*b_bcast_dc_of_dofs for a_i in a_ary_of_dofs]))
+        obj_array.new_1d([a_i*b_bcast_dc_of_dofs for a_i in a_ary_of_dofs]))
 
     # Array container and vector
     assert equal(
@@ -1375,7 +1507,7 @@ class ArrayContainerWithNumpy:
     __array_ufunc__ = None
 
 
-def test_array_container_with_numpy(actx_factory):
+def test_array_container_with_numpy(actx_factory: ArrayContextFactory):
     actx = actx_factory()
 
     mystate = ArrayContainerWithNumpy(
@@ -1383,8 +1515,9 @@ def test_array_container_with_numpy(actx_factory):
             v=DOFArray(actx, (actx.from_numpy(np.zeros(42)),)),
             )
 
-    from arraycontext import rec_map_array_container
-    rec_map_array_container(lambda x: x, mystate)
+    # FIXME: Possibly, rec_map_container's types could be taught that numpy
+    # arrays can happen, but life's too short.
+    rec_map_container(lambda x: x, mystate)
 
 
 # }}}
@@ -1392,7 +1525,7 @@ def test_array_container_with_numpy(actx_factory):
 
 # {{{ test_actx_compile_on_pure_array_return
 
-def test_actx_compile_on_pure_array_return(actx_factory):
+def test_actx_compile_on_pure_array_return(actx_factory: ArrayContextFactory):
     def _twice(x):
         return 2 * x
 
@@ -1413,7 +1546,7 @@ class MySampleTag(Tag):
     pass
 
 
-def test_taggable_cl_array_tags(actx_factory):
+def test_taggable_cl_array_tags(actx_factory: ArrayContextFactory):
     actx = actx_factory()
     if not isinstance(actx, PyOpenCLArrayContext):
         pytest.skip(f"not relevant for '{type(actx).__name__}'")
@@ -1458,7 +1591,7 @@ def test_taggable_cl_array_tags(actx_factory):
 # }}}
 
 
-def test_to_numpy_on_frozen_arrays(actx_factory):
+def test_to_numpy_on_frozen_arrays(actx_factory: ArrayContextFactory):
     # See https://github.com/inducer/arraycontext/issues/159
     actx = actx_factory()
     u = actx.freeze(actx.np.zeros(10, dtype="float64")+1)
@@ -1466,7 +1599,7 @@ def test_to_numpy_on_frozen_arrays(actx_factory):
     np.testing.assert_allclose(actx.to_numpy(u), 1)
 
 
-def test_tagging(actx_factory):
+def test_tagging(actx_factory: ArrayContextFactory):
     actx = actx_factory()
 
     if isinstance(actx, NumpyArrayContext | EagerJAXArrayContext | CupyArrayContext):
@@ -1487,7 +1620,7 @@ def test_tagging(actx_factory):
     assert not ary.axes[1].tags_of_type(ExampleTag)
 
 
-def test_compile_anonymous_function(actx_factory):
+def test_compile_anonymous_function(actx_factory: ArrayContextFactory):
     from functools import partial
 
     # See https://github.com/inducer/grudge/issues/287
@@ -1514,9 +1647,13 @@ def test_compile_anonymous_function(actx_factory):
             ((1, 5, 20), {"dtype": np.complex128}),
             ((1, 5, 20), {"dtype": np.int32}),
             ])
-def test_linspace(actx_factory, args, kwargs):
+def test_linspace(actx_factory: ArrayContextFactory, args, kwargs):
     if "Jax" in actx_factory.__class__.__name__:
         pytest.xfail("jax actx does not have arange")
+    if ("PytatoPyOpenCL" in actx_factory.__class__.__name__
+            and kwargs.get("dtype")
+            and np.dtype(kwargs["dtype"]).kind == "i"):
+        pytest.xfail("jax pyopencl actx can't cast float to int")
 
     actx = actx_factory()
 
@@ -1527,6 +1664,25 @@ def test_linspace(actx_factory, args, kwargs):
     np_linspace = np.linspace(*args, **kwargs)
 
     assert np.allclose(actx_linspace, np_linspace)
+
+
+# {{{ test_to_numpy_transpose
+
+def test_to_numpy_transpose(actx_factory: ArrayContextFactory):
+    # fails prior to <https://github.com/inducer/arraycontext/pull/357> for
+    # pyopencl actx -- cl_array.Array.transpose generates non-contiguous
+    # arrays requiring non-trivial logic for to host copies.
+    actx = actx_factory()
+    rng = np.random.default_rng()
+    np_ary = rng.random((256, 256, 256))
+    ary = actx.from_numpy(np_ary)
+    axis_perm = (0, 2, 1)
+
+    np.testing.assert_allclose(
+        actx.to_numpy(actx.np.transpose(ary, axis_perm)),
+        np.transpose(np_ary, axis_perm))
+
+# }}}
 
 
 if __name__ == "__main__":

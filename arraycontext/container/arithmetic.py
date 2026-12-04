@@ -1,4 +1,3 @@
-# mypy: disallow-untyped-defs
 from __future__ import annotations
 
 
@@ -8,6 +7,13 @@ __doc__ = """
 .. autofunction:: with_container_arithmetic
 
 .. autoclass:: BcastUntilActxArray
+
+References
+----------
+
+.. class:: TypeT
+
+    A type variable with an upper bound of :class:`type`.
 """
 
 
@@ -37,26 +43,56 @@ THE SOFTWARE.
 
 import enum
 import operator
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partialmethod
 from numbers import Number
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 from warnings import warn
 
 import numpy as np
+from typing_extensions import override
+
+from pytools.obj_array import (
+    ObjectArray,
+    # for backward compatibility
+    ObjectArray as NumpyObjectArray,  # ruff:ignore[unused-import]  # pyright: ignore[reportUnusedImport]
+)
 
 from arraycontext.container import (
     NotAnArrayContainerError,
     deserialize_container,
     serialize_container,
 )
-from arraycontext.context import ArrayContext, ArrayOrContainer
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from arraycontext.context import ArrayContext
+    from arraycontext.typing import (
+        ArrayOrContainer,
+        ArrayOrContainerOrScalar,
+    )
 
 
 # {{{ with_container_arithmetic
 
 T = TypeVar("T")
+
+TypeT = TypeVar("TypeT", bound=type)
+
+
+class _HasInitArraysSerialization(Protocol):
+    @classmethod
+    def _serialize_init_arrays_code(cls, instance_name: str) -> Mapping[str, str]:
+        ...
+
+    @classmethod
+    def _deserialize_init_arrays_code(cls,
+                tmpl_instance_name: str,
+                args: Mapping[str, str]
+            ) -> str:
+        ...
 
 
 @enum.unique
@@ -136,17 +172,9 @@ def _format_binary_op_str(op_str: str,
         return op_str.format(arg1, arg2)
 
 
-class NumpyObjectArrayMetaclass(type):
-    def __instancecheck__(cls, instance: Any) -> bool:
-        return isinstance(instance, np.ndarray) and instance.dtype == object
-
-
-class NumpyObjectArray(metaclass=NumpyObjectArrayMetaclass):
-    pass
-
-
 class ComplainingNumpyNonObjectArrayMetaclass(type):
-    def __instancecheck__(cls, instance: Any) -> bool:
+    @override
+    def __instancecheck__(cls, instance: object) -> bool:
         if isinstance(instance, np.ndarray) and instance.dtype != object:
             # Example usage site:
             # https://github.com/illinois-ceesd/mirgecom/blob/f5d0d97c41e8c8a05546b1d1a6a2979ec8ea3554/mirgecom/inviscid.py#L148-L149
@@ -186,7 +214,7 @@ def with_container_arithmetic(
             bcast_numpy_array: bool = False,
             _bcast_actx_array_type: bool | None = None,
             bcast_container_types: tuple[type, ...] | None = None,
-        ) -> Callable[[type], type]:
+        ) -> Callable[[TypeT], TypeT]:
     """A class decorator that implements built-in operators for array containers
     by propagating the operations to the elements of the container.
 
@@ -239,11 +267,15 @@ def with_container_arithmetic(
         structure type, the implementation might look like this::
 
             @classmethod
-            def _serialize_init_arrays_code(cls, instance_name):
+            def _serialize_init_arrays_code(cls,
+                        instance_name: str) -> Mapping[str, str]:
                 return {"u": f"{instance_name}.u", "v": f"{instance_name}.v"}
 
             @classmethod
-            def _deserialize_init_arrays_code(cls, tmpl_instance_name, args):
+            def _deserialize_init_arrays_code(cls,
+                        tmpl_instance_name: str,
+                        args: Mapping[str, str]
+                    ) -> str:
                 return f"u={args['u']}, v={args['v']}"
 
     :func:`dataclass_array_container` automatically generates an appropriate
@@ -256,7 +288,7 @@ def with_container_arithmetic(
     # - Anything that special-cases np.ndarray by type is broken by design because:
     #   - np.ndarray is an array context array.
     #   - numpy object arrays can be array containers.
-    #   Using NumpyObjectArray and NumpyNonObjectArray *may* be better?
+    #   Using ObjectArray and NumpyNonObjectArray *may* be better?
     #   They're new, so there is no operational experience with them.
     #
     # - Broadcast rules are hard to change once established, particularly
@@ -351,14 +383,14 @@ def with_container_arithmetic(
         def numpy_pred(name: str) -> str:
             return f"isinstance({name}, np.ndarray) and {name}.dtype.char == 'O'"
     else:
-        def numpy_pred(name: str) -> str:
+        def numpy_pred(name: str) -> str:  # pyright: ignore[reportUnusedParameter]
             return "False"  # optimized away
 
     if np.ndarray in container_types_bcast_across and bcasts_across_obj_array:
         raise ValueError("If numpy.ndarray is part of bcast_container_types, "
                 "bcast_obj_array must be False.")
 
-    numpy_check_types: list[type] = [NumpyObjectArray, ComplainingNumpyNonObjectArray]
+    numpy_check_types: list[type] = [ObjectArray, ComplainingNumpyNonObjectArray]
     container_types_bcast_across = tuple(
         new_ct
         for old_ct in container_types_bcast_across
@@ -368,7 +400,7 @@ def with_container_arithmetic(
         else [old_ct])
     )
 
-    desired_op_classes = set()
+    desired_op_classes: set[_OpClass] = set()
     if arithmetic:
         desired_op_classes.add(_OpClass.ARITHMETIC)
     if matmul:
@@ -384,7 +416,7 @@ def with_container_arithmetic(
 
     # }}}
 
-    def wrap(cls: Any) -> Any:
+    def wrap(cls: TypeT) -> TypeT:
         if not hasattr(cls, "__array_ufunc__"):
             warn(f"{cls} does not have __array_ufunc__ set. "
                  "This will cause numpy to attempt broadcasting, in a way that "
@@ -518,15 +550,16 @@ def with_container_arithmetic(
 
         # {{{ unary operators
 
+        cls_init_arg_ser = cast("type[_HasInitArraysSerialization]", cls)
         for dunder_name, op_str, op_cls in _UNARY_OP_AND_DUNDER:
             if op_cls not in desired_op_classes:
                 continue
 
             fname = f"_{cls.__name__.lower()}_{dunder_name}"
-            init_args = cls._deserialize_init_arrays_code("arg1", {
+            init_args = cls_init_arg_ser._deserialize_init_arrays_code("arg1", {
                     key_arg1: _format_unary_op_str(op_str, expr_arg1)
                     for key_arg1, expr_arg1 in
-                    cls._serialize_init_arrays_code("arg1").items()
+                    cls_init_arg_ser._serialize_init_arrays_code("arg1").items()
                     })
 
             gen(f"""
@@ -557,24 +590,28 @@ def with_container_arithmetic(
 
                 continue
 
-            zip_init_args = cls._deserialize_init_arrays_code("arg1", {
+            zip_init_args = cls_init_arg_ser._deserialize_init_arrays_code("arg1", {
                     same_key(key_arg1, key_arg2):
                     _format_binary_op_str(op_str, expr_arg1, expr_arg2)
                     for (key_arg1, expr_arg1), (key_arg2, expr_arg2) in zip(
-                        cls._serialize_init_arrays_code("arg1").items(),
-                        cls._serialize_init_arrays_code("arg2").items(),
+                        cls_init_arg_ser._serialize_init_arrays_code("arg1").items(),
+                        cls_init_arg_ser._serialize_init_arrays_code("arg2").items(),
                         strict=True)
                     })
-            bcast_init_args_arg1_is_outer = cls._deserialize_init_arrays_code("arg1", {
-                    key_arg1: _format_binary_op_str(op_str, expr_arg1, "arg2")
-                    for key_arg1, expr_arg1 in
-                    cls._serialize_init_arrays_code("arg1").items()
-                    })
-            bcast_init_args_arg2_is_outer = cls._deserialize_init_arrays_code("arg2", {
-                    key_arg2: _format_binary_op_str(op_str, "arg1", expr_arg2)
-                    for key_arg2, expr_arg2 in
-                    cls._serialize_init_arrays_code("arg2").items()
-                    })
+            bcast_init_args_arg1_is_outer = \
+            cls_init_arg_ser._deserialize_init_arrays_code(
+                    "arg1", {
+                        key_arg1: _format_binary_op_str(op_str, expr_arg1, "arg2")
+                        for key_arg1, expr_arg1 in
+                        cls_init_arg_ser._serialize_init_arrays_code("arg1").items()
+                        })
+            bcast_init_args_arg2_is_outer = \
+            cls_init_arg_ser._deserialize_init_arrays_code(
+                    "arg2", {
+                        key_arg2: _format_binary_op_str(op_str, "arg1", expr_arg2)
+                        for key_arg2, expr_arg2 in
+                        cls_init_arg_ser._serialize_init_arrays_code("arg2").items()
+                        })
 
             # {{{ "forward" binary operators
 
@@ -604,8 +641,7 @@ def with_container_arithmetic(
                 if bcast_actx_array_type:
                     if __debug__:
                         bcast_actx_ary_types: tuple[str, ...] = (
-                            "*_raise_if_actx_none("
-                            "arg1.array_context).array_types",)
+                            "*_raise_if_actx_none(arg1.array_context).array_types",)
                     else:
                         bcast_actx_ary_types = (
                                 "*arg1.array_context.array_types",)
@@ -652,8 +688,7 @@ def with_container_arithmetic(
                 if bcast_actx_array_type:
                     if __debug__:
                         bcast_actx_ary_types = (
-                            "*_raise_if_actx_none("
-                            "arg2.array_context).array_types",)
+                            "*_raise_if_actx_none(arg2.array_context).array_types",)
                     else:
                         bcast_actx_ary_types = (
                                 "*arg2.array_context.array_types",)
@@ -759,11 +794,11 @@ class BcastUntilActxArray:
 
     def _binary_op(self,
                    op: Callable[
-                       [ArrayOrContainer, ArrayOrContainer],
-                       ArrayOrContainer
+                       [ArrayOrContainerOrScalar, ArrayOrContainerOrScalar],
+                       ArrayOrContainerOrScalar
                    ],
-                   right: ArrayOrContainer
-               ) -> ArrayOrContainer:
+                   right: ArrayOrContainerOrScalar
+               ) -> ArrayOrContainerOrScalar:
         try:
             serialized = serialize_container(right)
         except NotAnArrayContainerError:
@@ -778,11 +813,11 @@ class BcastUntilActxArray:
 
     def _rev_binary_op(self,
                    op: Callable[
-                       [ArrayOrContainer, ArrayOrContainer],
-                       ArrayOrContainer
+                       [ArrayOrContainerOrScalar, ArrayOrContainerOrScalar],
+                       ArrayOrContainerOrScalar
                    ],
-                   left: ArrayOrContainer
-               ) -> ArrayOrContainer:
+                   left: ArrayOrContainerOrScalar
+               ) -> ArrayOrContainerOrScalar:
         try:
             serialized = serialize_container(left)
         except NotAnArrayContainerError:

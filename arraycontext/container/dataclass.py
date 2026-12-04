@@ -1,8 +1,14 @@
-# mypy: disallow-untyped-defs
-
 """
 .. currentmodule:: arraycontext
 .. autofunction:: dataclass_array_container
+
+References
+----------
+
+.. currentmodule:: arraycontext.container.dataclass
+.. class:: T
+
+    A type variable. Represents the dataclass being turned into an array container.
 """
 from __future__ import annotations
 
@@ -31,11 +37,29 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 """
 
-from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
-from typing import NamedTuple, Union, get_args, get_origin
+from typing import (
+    TYPE_CHECKING,
+    NamedTuple,
+    TypeVar,
+)
+from warnings import warn
+
+import numpy as np
 
 from arraycontext.container import is_array_container_type
+from arraycontext.typing import (
+    all_type_leaves_satisfy_predicate,
+    is_scalar_type,
+)
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from types import GenericAlias, UnionType
+
+
+T = TypeVar("T")
 
 
 # {{{ dataclass containers
@@ -48,12 +72,33 @@ class _Field(NamedTuple):
     type: type
 
 
-def is_array_type(tp: type) -> bool:
-    from arraycontext import Array
-    return tp is Array or is_array_container_type(tp)
+def _is_array_or_container_type(
+            tp: type | GenericAlias | UnionType | TypeVar, /, *,
+            allow_scalar: bool = True,
+            require_homogeneity: bool = True,
+        ) -> bool:
+    def _is_array_or_container_or_scalar(tp: type) -> bool:
+        if tp is np.ndarray:
+            warn("Encountered 'numpy.ndarray' in a dataclass_array_container. "
+                 "This is deprecated and will stop working in 2026. "
+                 "If you meant an object array, use pytools.obj_array.ObjectArray. "
+                 "For other uses, file an issue to discuss.",
+                 DeprecationWarning, stacklevel=1)
+            return True
+
+        from arraycontext import Array
+
+        return (
+                is_array_container_type(tp)
+                or tp is Array
+                or (allow_scalar and is_scalar_type(tp)))
+
+    return all_type_leaves_satisfy_predicate(
+                    _is_array_or_container_or_scalar, tp,
+                    require_homogeneity=require_homogeneity)
 
 
-def dataclass_array_container(cls: type) -> type:
+def dataclass_array_container(cls: type[T]) -> type[T]:
     """A class decorator that makes the class to which it is applied an
     :class:`ArrayContainer` by registering appropriate implementations of
     :func:`serialize_container` and :func:`deserialize_container`.
@@ -77,63 +122,20 @@ def dataclass_array_container(cls: type) -> type:
         means that *cls* must live in a module that is importable.
     """
 
-    from types import GenericAlias, UnionType
-
     assert is_dataclass(cls)
 
     def is_array_field(f: _Field) -> bool:
         field_type = f.type
-
-        # NOTE: unions of array containers are treated separately to handle
-        # unions of only array containers, e.g. `Union[np.ndarray, Array]`, as
-        # they can work seamlessly with arithmetic and traversal.
-        #
-        # `Optional[ArrayContainer]` is not allowed, since `None` is not
-        # handled by `with_container_arithmetic`, which is the common case
-        # for current container usage. Other type annotations, e.g.
-        # `Tuple[Container, Container]`, are also not allowed, as they do not
-        # work with `with_container_arithmetic`.
-        #
-        # This is not set in stone, but mostly driven by current usage!
-
-        origin = get_origin(field_type)
-        # NOTE: `UnionType` is returned when using `Type1 | Type2`
-        if origin in (Union, UnionType):
-            if all(is_array_type(arg) for arg in get_args(field_type)):
-                return True
-            else:
-                raise TypeError(
-                        f"Field '{f.name}' union contains non-array container "
-                        "arguments. All arguments must be array containers.")
-
-        # NOTE: this should never happen due to using `inspect.get_annotations`
         assert not isinstance(field_type, str)
 
-        if __debug__:
-            if not f.init:
-                raise ValueError(
-                        f"Field with 'init=False' not allowed: '{f.name}'")
+        if not f.init:
+            raise ValueError(
+                    f"Field with 'init=False' not allowed: '{f.name}'")
 
-            # NOTE:
-            # * `GenericAlias` catches typed `list`, `tuple`, etc.
-            # * `_BaseGenericAlias` catches `List`, `Tuple`, etc.
-            # * `_SpecialForm` catches `Any`, `Literal`, etc.
-            from typing import (  # type: ignore[attr-defined]
-                _BaseGenericAlias,
-                _SpecialForm,
-            )
-            if isinstance(field_type, GenericAlias | _BaseGenericAlias | _SpecialForm):
-                # NOTE: anything except a Union is not allowed
-                raise TypeError(
-                        f"Typing annotation not supported on field '{f.name}': "
-                        f"'{field_type!r}'")
-
-            if not isinstance(field_type, type):
-                raise TypeError(
-                        f"Field '{f.name}' not an instance of 'type': "
-                        f"'{field_type!r}'")
-
-        return is_array_type(field_type)
+        try:
+            return _is_array_or_container_type(field_type)
+        except TypeError as e:
+            raise TypeError(f"Field '{f.name}': {e}") from None
 
     from pytools import partition
 
@@ -161,14 +163,16 @@ def _get_annotated_fields(cls: type) -> Sequence[_Field]:
     from inspect import get_annotations
 
     result = []
-    cls_ann: Mapping[str, type] | None = None
+    field_name_to_type: Mapping[str, type] | None = None
     for field in fields(cls):
         field_type_or_str = field.type
         if isinstance(field_type_or_str, str):
-            if cls_ann is None:
-                cls_ann = get_annotations(cls, eval_str=True)
+            if field_name_to_type is None:
+                field_name_to_type = {}
+                for subcls in cls.__mro__[::-1]:
+                    field_name_to_type.update(get_annotations(subcls, eval_str=True))
 
-            field_type = cls_ann[field.name]
+            field_type = field_name_to_type[field.name]
         else:
             field_type = field_type_or_str
 

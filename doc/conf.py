@@ -13,11 +13,12 @@ release = metadata.version("arraycontext")
 version = ".".join(release.split(".")[:2])
 
 intersphinx_mapping = {
-    "jax": ("https://jax.readthedocs.io/en/latest/", None),
+    "jax": ("https://docs.jax.dev/en/latest/", None),
     "loopy": ("https://documen.tician.de/loopy", None),
     "meshmode": ("https://documen.tician.de/meshmode", None),
     "numpy": ("https://numpy.org/doc/stable/", None),
     "pymbolic": ("https://documen.tician.de/pymbolic", None),
+    "namedisl": ("https://documen.tician.de/namedisl", None),
     "pyopencl": ("https://documen.tician.de/pyopencl", None),
     "pytato": ("https://documen.tician.de/pytato", None),
     "pytest": ("https://docs.pytest.org/en/latest/", None),
@@ -42,6 +43,20 @@ sys._BUILDING_SPHINX_DOCS = True
 
 
 nitpick_ignore_regex = [
-    ["py:class", r"arraycontext\.context\.ContainerOrScalarT"],
-    ["py:class", r"ArrayOrContainer"],
+    ["py:class", r"arraycontext.typing._UserDefinedArrayContainer"],
+    ["py:class", r"arraycontext.typing._UserDefinedArithArrayContainer"],
+    ["py:class", r"np.integer"],
+    ["py:class", r".*\|.*"],
+    ["py:data", r"types.EllipsisType"],
     ]
+
+sphinxconfig_missing_reference_aliases = {
+    # pyopencl
+    "cl.Device": "obj:pyopencl.Device",
+    # namedisl
+    "nisl.Set": "obj:namedisl.Set",
+}
+
+
+def setup(app):
+    app.connect("missing-reference", process_autodoc_missing_reference)  # ruff:ignore[undefined-name]
