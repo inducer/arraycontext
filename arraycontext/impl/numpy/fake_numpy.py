@@ -46,6 +46,7 @@ from arraycontext.typing import ArrayOrContainer, OrderCF, is_scalar_like
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import Any
 
     from numpy.typing import DTypeLike
 
@@ -267,7 +268,7 @@ class NumpyFakeNumpyNamespace(BaseFakeNumpyNamespace):
                 return false_ary
             return np.logical_and.reduce(
                     [(true_ary if kx_i == ky_i else false_ary)
-                        and cast("np.ndarray", self.array_equal(x_i, y_i))
+                        and cast("np.ndarray[Any, Any]", self.array_equal(x_i, y_i))
                         for (kx_i, x_i), (ky_i, y_i)
                         in zip(serialized_x, serialized_y, strict=True)],
                     initial=true_ary)
