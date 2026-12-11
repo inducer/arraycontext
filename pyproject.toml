@@ -124,11 +124,11 @@ lines-after-imports = 2
 required-imports = ["from __future__ import annotations"]
 
 [tool.ruff.lint.per-file-ignores]
-"doc/conf.py" = ["missing-required-import", "exec-builtin"]
+"doc/conf.py" = ["missing-required-import", "exec"]
 # To avoid a requirement of array container definitions being someplace importable
 # from @dataclass_array_container.
 "test/test_utils.py" = ["missing-required-import"]
-"test/*.py" = ["exec-builtin"]
+"test/*.py" = ["exec"]
 
 [tool.typos.default]
 extend-ignore-re = [

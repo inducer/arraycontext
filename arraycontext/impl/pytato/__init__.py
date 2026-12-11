@@ -135,7 +135,7 @@ def _preprocess_array_tags(tags: ToTagSetConvertible) -> frozenset[Tag]:
 # }}}
 
 
-class _NotOnlyDataWrappers(Exception):  # ruff:ignore[error-suffix-on-exception-name]
+class _NotOnlyDataWrappers(Exception):  # ruff:ignore[exception-class-without-error-suffix]
     pass
 
 
