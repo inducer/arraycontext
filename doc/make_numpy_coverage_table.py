@@ -243,7 +243,7 @@ if __name__ == "__main__":
     ctxs = initialize_contexts()
 
     if args.filename:
-        with open(args.filename, "w") as outf:
+        with open(args.filename, "w", encoding="utf-8") as outf:
             write(outf)
     else:
         import sys
