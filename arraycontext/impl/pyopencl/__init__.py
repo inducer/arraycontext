@@ -101,6 +101,7 @@ class PyOpenCLArrayContext(ArrayContext):
         as the allocator can help avoid this cost.
 
     .. automethod:: transform_loopy_program
+    .. automethod:: from_numpy_with_host_copy
     """
 
     context: cl.Context
@@ -257,6 +258,18 @@ class PyOpenCLArrayContext(ArrayContext):
             self._rec_map_container(_from_numpy, array, (np.ndarray,), strict=True),  # pyright: ignore[reportArgumentType]
             actx=self)
 
+    def from_numpy_with_host_copy(self, array: NDArray[Any]) -> Array:
+        """Return the :class:`numpy.ndarray` *array* converted to the array
+        context's array type, keeping a host copy of *array*.
+
+        A subsequent call to :meth:`to_numpy` avoids a device transfer.
+        :meth:`freeze` preserves the copy. The copy is not updated if the
+        device data is modified.
+        """
+        result = self.from_numpy(array)
+        vars(result)["_arraycontext_host_copy"] = array.copy(order="K")
+        return result
+
     @overload
     def to_numpy(self, array: Array) -> np.ndarray:
         ...
@@ -300,6 +313,8 @@ class PyOpenCLArrayContext(ArrayContext):
                  array: ArrayOrContainerOrScalar
                  ) -> NumpyOrContainerOrScalar:
         def _to_numpy(ary):
+            if hasattr(ary, "_arraycontext_host_copy"):
+                return ary._arraycontext_host_copy.copy(order="K")
             if ary.flags.forc:
                 # pyopencl supports host transfers only for contiguous arrays.
                 return ary.get(queue=self.queue)
@@ -322,6 +337,10 @@ class PyOpenCLArrayContext(ArrayContext):
     def freeze(self, array: ArrayOrContainerOrScalarT) -> ArrayOrContainerOrScalarT:
         def _freeze(ary):
             ary.finish()
+            if hasattr(ary, "_arraycontext_host_copy"):
+                frozen = ary.with_queue(None)
+                frozen._arraycontext_host_copy = ary._arraycontext_host_copy
+                return frozen
             return ary.with_queue(None)
 
         return with_array_context(self._rec_map_container(_freeze, array), actx=None)
